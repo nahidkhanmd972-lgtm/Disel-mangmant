@@ -17,7 +17,7 @@ Commercial fleet diesel accounting web app with Excel-style multi-vehicle entry 
    - `GROQ_API_KEY` = *(optional backup server key for faster Nahid AI replies)*
 5. Click **Deploy**. Your free standalone link (`https://...onrender.com`) opens directly in Chrome for everyone and can be installed on Android phones via **Install App / Add to Home Screen**.
 
-> Note: Render free web services sleep after ~15 minutes of inactivity. The first request after sleep takes 30–50 seconds to wake up.
+> **Keep it awake 24/7 for free (no sleep screen):** Render free web services sleep after ~15 minutes of inactivity. Create a free monitor at [UptimeRobot](https://uptimerobot.com) targeting `https://YOUR-APP.onrender.com/api/ping` every **10 minutes** so the app stays awake for your team.
 
 ## Local Development
 

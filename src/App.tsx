@@ -104,53 +104,71 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    fetch('/api/fuel-ai/status')
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
-            connected?: boolean;
-            model?: string;
-            providers?: {
-              gemini?: { connected?: boolean; model?: string };
-              groq?: { connected?: boolean; model?: string };
-            };
-            vision?: {
-              gemini?: boolean;
-              groq?: boolean;
-              groqModel?: string | null;
-            };
-          } | null
-        ) => {
-          if (!active || !data) return;
-          setAiStatus({
-            checked: true,
-            connected: Boolean(data.connected),
-            model: 'nahid-ai',
-            providers: {
-              gemini: {
-                connected: Boolean(data.providers?.gemini?.connected),
-                model: '',
+    let retryTimer: number | undefined;
+
+    const checkAiStatus = (attempt = 0) => {
+      fetch('/api/fuel-ai/status', { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then(
+          (
+            data: {
+              connected?: boolean;
+              providers?: {
+                gemini?: { connected?: boolean };
+                groq?: { connected?: boolean };
+              };
+              vision?: {
+                gemini?: boolean;
+                groq?: boolean;
+              };
+            } | null
+          ) => {
+            if (!active) return;
+            if (!data) {
+              if (attempt < 2) {
+                retryTimer = window.setTimeout(() => checkAiStatus(attempt + 1), 8000);
+              }
+              setAiStatus((prev) => ({ ...prev, checked: true, connected: false }));
+              return;
+            }
+            setAiStatus({
+              checked: true,
+              connected: Boolean(data.connected),
+              model: 'nahid-ai',
+              providers: {
+                gemini: {
+                  connected: Boolean(data.providers?.gemini?.connected),
+                  model: '',
+                },
+                groq: {
+                  connected: Boolean(data.providers?.groq?.connected),
+                  model: '',
+                },
               },
-              groq: {
-                connected: Boolean(data.providers?.groq?.connected),
-                model: '',
+              vision: {
+                gemini: Boolean(data.vision?.gemini ?? data.providers?.gemini?.connected),
+                groq: Boolean(data.vision?.groq),
+                groqModel: null,
               },
-            },
-            vision: {
-              gemini: Boolean(data.vision?.gemini ?? data.providers?.gemini?.connected),
-              groq: Boolean(data.vision?.groq),
-              groqModel: null,
-            },
-          });
-        }
-      )
-      .catch(() => {
-        if (!active) return;
-        setAiStatus((prev) => ({ ...prev, checked: true, connected: false }));
-      });
+            });
+          }
+        )
+        .catch(() => {
+          if (!active) return;
+          if (attempt < 2) {
+            retryTimer = window.setTimeout(() => checkAiStatus(attempt + 1), 8000);
+          }
+          setAiStatus((prev) => ({ ...prev, checked: true, connected: false }));
+        });
+    };
+
+    // Quietly wake server on boot while the cached app UI is already ready to use.
+    fetch('/api/ping', { cache: 'no-store' }).catch(() => {});
+    checkAiStatus(0);
+
     return () => {
       active = false;
+      if (retryTimer) window.clearTimeout(retryTimer);
     };
   }, []);
 

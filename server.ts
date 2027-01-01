@@ -617,6 +617,11 @@ async function callGroqProvider(prompt: string): Promise<{ answer: string; model
   throw lastErr ?? { status: 502, message: 'Nahid AI is temporarily unavailable.' };
 }
 
+app.get('/api/ping', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true, service: 'nahid-ai-fuel-manager' });
+});
+
 app.get('/api/fuel-ai/status', async (_req, res) => {
   const { geminiConnected, groqConnected } = getConfiguredProviders();
   const groqKey = process.env.GROQ_API_KEY?.trim();
@@ -901,6 +906,10 @@ async function startServer() {
     console.log(`Nahid AI Fuel Manager server running on http://localhost:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason);
+});
 
 startServer().catch((err) => {
   console.error('Failed to start server:', err);
