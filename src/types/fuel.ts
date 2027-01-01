@@ -9,6 +9,8 @@ export interface User {
   email: string;
   pass: string;
   role: Role;
+  photoURL?: string;
+  isGoogle?: boolean;
 }
 
 export interface FleetVehicle {

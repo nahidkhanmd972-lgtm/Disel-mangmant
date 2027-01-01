@@ -1,0 +1,175 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Private per-user fuel workspace profile, PII, tank settings, and bounded fleet list.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the workspace owner."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "User display name from Google profile."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "User email address (private PII, owner-only read)."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Optional Google avatar URL."
+        },
+        "company": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Company or site display name."
+        },
+        "unit": {
+          "type": "string",
+          "enum": ["Liters", "Gallons"],
+          "description": "Fuel volume unit preference."
+        },
+        "meterTotal": {
+          "type": "number",
+          "description": "Latest cumulative pump meter reading."
+        },
+        "tankBalance": {
+          "type": "number",
+          "description": "Current calculated tank balance."
+        },
+        "tankCapacity": {
+          "type": "number",
+          "description": "Total tank storage capacity."
+        },
+        "openingTankSeed": {
+          "type": "number",
+          "description": "Initial opening tank balance seed."
+        },
+        "fleet": {
+          "type": "array",
+          "description": "Bounded list of saved fleet vehicles (max 250)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["ownerId", "displayName", "email", "company", "unit", "meterTotal", "tankBalance", "createdAt", "updatedAt"]
+    },
+    "DailyRecord": {
+      "title": "DailyRecord",
+      "description": "Private daily multi-vehicle diesel accounting record keyed by YYYY-MM-DD.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "receiptId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "prevMeter": { "type": "number" },
+        "todayMeter": { "type": "number" },
+        "dispensed": { "type": "number" },
+        "entries": { "type": "array" },
+        "vehSum": { "type": "number" },
+        "fueledCount": { "type": "number" },
+        "missing": { "type": "array" },
+        "dups": { "type": "array" },
+        "openTank": { "type": "number" },
+        "refill": { "type": "number" },
+        "closeTank": { "type": "number" },
+        "diff": { "type": "number" },
+        "summary": { "type": "string", "maxLength": 500 },
+        "locked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "date",
+        "receiptId",
+        "prevMeter",
+        "todayMeter",
+        "dispensed",
+        "entries",
+        "vehSum",
+        "fueledCount",
+        "missing",
+        "dups",
+        "openTank",
+        "refill",
+        "closeTank",
+        "diff",
+        "summary",
+        "locked",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RefillEntry": {
+      "title": "RefillEntry",
+      "description": "Private fuel tank refill history entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "time": { "type": "string", "maxLength": 20 },
+        "qty": { "type": "number" },
+        "supplier": { "type": "string", "maxLength": 120 },
+        "remarks": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "id", "date", "qty", "supplier", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Private per-user fuel profile and workspace settings (owner-only read/write, PII isolated)."
+    },
+    "/users/{userId}/records/{recordId}": {
+      "schema": { "$ref": "#/entities/DailyRecord" },
+      "description": "Private per-user daily fuel accounting records (subcollection for quota efficiency)."
+    },
+    "/users/{userId}/refills/{refillId}": {
+      "schema": { "$ref": "#/entities/RefillEntry" },
+      "description": "Private per-user tank refill logs (subcollection for quota efficiency)."
+    }
+  }
+}

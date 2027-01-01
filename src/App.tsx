@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signOut, type User as FirebaseUser } from 'firebase/auth';
 import {
   BarChart3,
   Calculator,
@@ -21,18 +22,29 @@ import { NotebookScannerModal } from './components/NotebookScannerModal';
 import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
 import { TankReceiptView, type RefillInput } from './components/TankReceiptView';
+import {
+  deleteCloudRecord,
+  deleteCloudRefill,
+  loadUserCloudState,
+  saveCloudWorkspaceSettings,
+  toggleCloudRecordLock,
+  uploadFullDbToCloud,
+  upsertCloudRecord,
+  upsertCloudRefill,
+} from './lib/cloudSync';
+import { auth, testConnection } from './lib/firebase';
 import type {
   AiStatus,
   DB,
   DayRec,
   Lang,
   PendingScanDraft,
+  Refill,
   Tab,
   User,
 } from './types/fuel';
 import {
   DB_STORAGE_KEY,
-  SESSION_STORAGE_KEY,
   loadStoredDB,
   recalculateTankState,
 } from './utils/fuelLogic';
@@ -42,13 +54,11 @@ const THEME_KEY = 'nahid_fuel_theme_v1';
 
 export default function App() {
   const [db, setDb] = useState<DB>(loadStoredDB);
-  const [uid, setUid] = useState<string | null>(() => {
-    try {
-      return window.localStorage.getItem(SESSION_STORAGE_KEY) || '1';
-    } catch {
-      return '1';
-    }
-  });
+  const dbRef = useRef<DB>(db);
+  const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
+  const [cloudStatus, setCloudStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [cloudError, setCloudError] = useState('');
+  const settingsSyncTimerRef = useRef<number | undefined>(undefined);
   const [showAuth, setShowAuth] = useState(false);
   const [tab, setTab] = useState<Tab>('dash');
   const [lang, setLang] = useState<Lang>('en');
@@ -79,13 +89,24 @@ export default function App() {
   const [pendingScanDraft, setPendingScanDraft] = useState<PendingScanDraft | null>(null);
 
   const today = new Date().toISOString().slice(0, 10);
-  const user = useMemo(
-    () => db.users.find((u) => u.id === uid) ?? db.users[0],
-    [db.users, uid]
-  );
+  const user: User = useMemo(() => {
+    if (fbUser) {
+      return {
+        id: fbUser.uid,
+        name: fbUser.displayName || fbUser.email?.split('@')[0] || 'User',
+        email: fbUser.email || '',
+        pass: '',
+        role: 'boss',
+        photoURL: fbUser.photoURL || undefined,
+        isGoogle: true,
+      };
+    }
+    return db.users[0];
+  }, [db.users, fbUser]);
   const t = TRANSLATIONS[lang];
 
   useEffect(() => {
+    dbRef.current = db;
     try {
       window.localStorage.setItem(DB_STORAGE_KEY, JSON.stringify(db));
     } catch {
@@ -101,6 +122,77 @@ export default function App() {
       // Ignore storage errors
     }
   }, [dark]);
+
+  const friendlyCloudError = useCallback((err: unknown): string => {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (raw.includes('offline') || raw.includes('network')) {
+      return 'Offline right now. Changes stay saved on this device.';
+    }
+    if (raw.includes('permission-denied') || raw.includes('Missing or insufficient permissions')) {
+      return 'Cloud permission denied. Please sign in again with Google.';
+    }
+    return 'Cloud sync could not finish. Local data is still safe on this device.';
+  }, []);
+
+  const syncFromCloud = useCallback(
+    async (targetUser: FirebaseUser) => {
+      if (!targetUser.emailVerified) return;
+      setCloudStatus('syncing');
+      setCloudError('');
+      try {
+        const result = await loadUserCloudState(targetUser, dbRef.current);
+        setDb(result.db);
+        setCloudStatus('synced');
+      } catch (err) {
+        setCloudStatus('error');
+        setCloudError(friendlyCloudError(err));
+      }
+    },
+    [friendlyCloudError]
+  );
+
+  const scheduleSettingsSync = useCallback(
+    (targetUser: FirebaseUser | null, nextDb: DB) => {
+      if (!targetUser || !targetUser.emailVerified) return;
+      if (settingsSyncTimerRef.current) {
+        window.clearTimeout(settingsSyncTimerRef.current);
+      }
+      setCloudStatus('syncing');
+      settingsSyncTimerRef.current = window.setTimeout(() => {
+        saveCloudWorkspaceSettings(targetUser, nextDb)
+          .then(() => {
+            setCloudStatus('synced');
+            setCloudError('');
+          })
+          .catch((err) => {
+            setCloudStatus('error');
+            setCloudError(friendlyCloudError(err));
+          });
+      }, 1200);
+    },
+    [friendlyCloudError]
+  );
+
+  useEffect(() => {
+    void testConnection();
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      if (nextUser && nextUser.emailVerified) {
+        setFbUser(nextUser);
+        setShowAuth(false);
+        void syncFromCloud(nextUser);
+      } else {
+        setFbUser(null);
+        setCloudStatus('idle');
+        setCloudError('');
+      }
+    });
+    return () => {
+      unsubscribe();
+      if (settingsSyncTimerRef.current) {
+        window.clearTimeout(settingsSyncTimerRef.current);
+      }
+    };
+  }, [syncFromCloud]);
 
   useEffect(() => {
     let active = true;
@@ -172,127 +264,201 @@ export default function App() {
     };
   }, []);
 
-  const handleSignIn = (found: User) => {
-    try {
-      window.localStorage.setItem(SESSION_STORAGE_KEY, found.id);
-    } catch {
-      // Ignore
+  const runCloudTask = useCallback(
+    async (task: () => Promise<unknown>) => {
+      if (!fbUser || !fbUser.emailVerified) return;
+      setCloudStatus('syncing');
+      try {
+        await task();
+        setCloudStatus('synced');
+        setCloudError('');
+      } catch (err) {
+        setCloudStatus('error');
+        setCloudError(friendlyCloudError(err));
+      }
+    },
+    [fbUser, friendlyCloudError]
+  );
+
+  const handleLogoutOrSwitch = async () => {
+    if (fbUser) {
+      if (settingsSyncTimerRef.current) {
+        window.clearTimeout(settingsSyncTimerRef.current);
+      }
+      try {
+        await signOut(auth);
+      } catch {
+        // Ignore sign-out failure
+      }
+      setFbUser(null);
+      setCloudStatus('idle');
+      setCloudError('');
+      setTab('dash');
+      return;
     }
-    setUid(found.id);
-    setShowAuth(false);
-    setTab('dash');
-  };
-
-  const handleRegister = (nextUser: User) => {
-    setDb((prev) => ({ ...prev, users: [...prev.users, nextUser] }));
-    handleSignIn(nextUser);
-  };
-
-  const handleSwitchAccount = () => {
     setShowAuth(true);
   };
 
+  const commitDb = useCallback((nextDb: DB) => {
+    dbRef.current = nextDb;
+    setDb(nextDb);
+  }, []);
+
   const handleAddFleet = (no: string, type: string) => {
-    setDb((prev) => ({
-      ...prev,
-      fleet: [...prev.fleet.filter((x) => x.no !== no), { no, type }],
-    }));
+    const nextDb: DB = {
+      ...dbRef.current,
+      fleet: [...dbRef.current.fleet.filter((x) => x.no !== no), { no, type }],
+    };
+    commitDb(nextDb);
+    scheduleSettingsSync(fbUser, nextDb);
   };
 
   const handleSaveDayRecord = (rec: DayRec, isLatestDate: boolean) => {
-    setDb((prev) => {
-      const nextRecords = [
-        rec,
-        ...prev.records.filter((x) => x.date !== rec.date),
-      ].sort((a, b) => b.date.localeCompare(a.date));
-      return recalculateTankState({
-        ...prev,
-        records: nextRecords,
-        meterTotal: isLatestDate ? rec.todayMeter : prev.meterTotal,
-      });
+    const nextRecords = [
+      rec,
+      ...dbRef.current.records.filter((x) => x.date !== rec.date),
+    ].sort((a, b) => b.date.localeCompare(a.date));
+    const nextDb = recalculateTankState({
+      ...dbRef.current,
+      records: nextRecords,
+      meterTotal: isLatestDate ? rec.todayMeter : dbRef.current.meterTotal,
+    });
+    const syncedRec = nextDb.records.find((x) => x.date === rec.date) ?? rec;
+    commitDb(nextDb);
+    void runCloudTask(async () => {
+      if (!fbUser) return;
+      await upsertCloudRecord(fbUser.uid, syncedRec);
+      await saveCloudWorkspaceSettings(fbUser, nextDb);
     });
   };
 
   const handleAddRefill = (entry: RefillInput) => {
-    setDb((prev) =>
-      recalculateTankState({
-        ...prev,
-        refills: [
-          {
-            id: `rf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            date: entry.date,
-            time: entry.time,
-            qty: entry.qty,
-            supplier: entry.supplier,
-            remarks: entry.remarks,
-          },
-          ...prev.refills,
-        ],
-      })
-    );
+    const newRefill: Refill = {
+      id: `rf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      date: entry.date,
+      time: entry.time,
+      qty: entry.qty,
+      supplier: entry.supplier,
+      remarks: entry.remarks,
+    };
+    const nextDb = recalculateTankState({
+      ...dbRef.current,
+      refills: [newRefill, ...dbRef.current.refills],
+    });
+    commitDb(nextDb);
+    void runCloudTask(async () => {
+      if (!fbUser) return;
+      await upsertCloudRefill(fbUser.uid, newRefill);
+      await saveCloudWorkspaceSettings(fbUser, nextDb);
+    });
   };
 
   const handleUpdateRefill = (id: string, entry: RefillInput) => {
-    setDb((prev) =>
-      recalculateTankState({
-        ...prev,
-        refills: prev.refills.map((rf) =>
-          rf.id === id
-            ? {
-                ...rf,
-                date: entry.date,
-                time: entry.time,
-                qty: entry.qty,
-                supplier: entry.supplier,
-                remarks: entry.remarks,
-              }
-            : rf
-        ),
-      })
-    );
+    const updatedRefill: Refill = {
+      id,
+      date: entry.date,
+      time: entry.time,
+      qty: entry.qty,
+      supplier: entry.supplier,
+      remarks: entry.remarks,
+    };
+    const nextDb = recalculateTankState({
+      ...dbRef.current,
+      refills: dbRef.current.refills.map((rf) => (rf.id === id ? updatedRefill : rf)),
+    });
+    commitDb(nextDb);
+    void runCloudTask(async () => {
+      if (!fbUser) return;
+      await upsertCloudRefill(fbUser.uid, updatedRefill);
+      await saveCloudWorkspaceSettings(fbUser, nextDb);
+    });
   };
 
   const handleDeleteRefill = (id: string) => {
-    setDb((prev) =>
-      recalculateTankState({
-        ...prev,
-        refills: prev.refills.filter((rf) => rf.id !== id),
-      })
-    );
+    const nextDb = recalculateTankState({
+      ...dbRef.current,
+      refills: dbRef.current.refills.filter((rf) => rf.id !== id),
+    });
+    commitDb(nextDb);
+    void runCloudTask(async () => {
+      if (!fbUser) return;
+      await deleteCloudRefill(fbUser.uid, id);
+      await saveCloudWorkspaceSettings(fbUser, nextDb);
+    });
   };
 
   const handleUpdateTankCapacity = (capacity: number) => {
-    setDb((prev) => ({
-      ...prev,
+    const nextDb: DB = {
+      ...dbRef.current,
       tankCapacity: capacity,
-    }));
+    };
+    commitDb(nextDb);
+    scheduleSettingsSync(fbUser, nextDb);
   };
 
   const handleToggleLock = (date: string) => {
-    setDb((prev) => ({
-      ...prev,
-      records: prev.records.map((x) =>
-        x.date === date ? { ...x, locked: !x.locked } : x
+    const existing = dbRef.current.records.find((x) => x.date === date);
+    if (!existing) return;
+    const nextLocked = !existing.locked;
+    const nextDb: DB = {
+      ...dbRef.current,
+      records: dbRef.current.records.map((x) =>
+        x.date === date ? { ...x, locked: nextLocked } : x
       ),
-    }));
+    };
+    commitDb(nextDb);
+    void runCloudTask(async () => {
+      if (!fbUser) return;
+      await toggleCloudRecordLock(fbUser.uid, date, nextLocked);
+    });
   };
 
   const handleDeleteRecord = (date: string) => {
-    setDb((prev) =>
-      recalculateTankState({
-        ...prev,
-        records: prev.records.filter((x) => x.date !== date),
-      })
-    );
+    const nextDb = recalculateTankState({
+      ...dbRef.current,
+      records: dbRef.current.records.filter((x) => x.date !== date),
+    });
+    commitDb(nextDb);
+    void runCloudTask(async () => {
+      if (!fbUser) return;
+      await deleteCloudRecord(fbUser.uid, date);
+      await saveCloudWorkspaceSettings(fbUser, nextDb);
+    });
+  };
+
+  const handleUpdateCompany = (company: string) => {
+    const nextDb: DB = { ...dbRef.current, company };
+    commitDb(nextDb);
+    scheduleSettingsSync(fbUser, nextDb);
+  };
+
+  const handleUpdateUnit = (unit: DB['unit']) => {
+    const nextDb: DB = { ...dbRef.current, unit };
+    commitDb(nextDb);
+    scheduleSettingsSync(fbUser, nextDb);
+  };
+
+  const handleImportDB = (nextDb: DB) => {
+    const normalized = recalculateTankState(nextDb);
+    commitDb(normalized);
+    if (fbUser && fbUser.emailVerified) {
+      void runCloudTask(() => uploadFullDbToCloud(fbUser, normalized));
+    }
+  };
+
+  const handleUploadLocalToCloud = () => {
+    if (!fbUser || !fbUser.emailVerified) return;
+    void runCloudTask(() => uploadFullDbToCloud(fbUser, dbRef.current));
   };
 
   if (showAuth) {
     return (
       <AuthView
-        users={db.users}
-        onSignIn={handleSignIn}
-        onRegister={handleRegister}
-        onBackToStore={() => setShowAuth(false)}
+        onContinueOffline={() => setShowAuth(false)}
+        onGoogleSuccess={() => {
+          setShowAuth(false);
+          setTab('dash');
+        }}
       />
     );
   }
@@ -456,13 +622,21 @@ export default function App() {
             aiStatus={aiStatus}
             onChangeLang={setLang}
             onToggleDark={() => setDark((prev) => !prev)}
-            onUpdateCompany={(company) => setDb((prev) => ({ ...prev, company }))}
-            onUpdateUnit={(unit) => setDb((prev) => ({ ...prev, unit }))}
-            onImportDB={(nextDb) => setDb(recalculateTankState(nextDb))}
-            onLogout={handleSwitchAccount}
-            logoutLabel="Switch Account"
+            onUpdateCompany={handleUpdateCompany}
+            onUpdateUnit={handleUpdateUnit}
+            onImportDB={handleImportDB}
+            onLogout={() => void handleLogoutOrSwitch()}
+            logoutLabel="Google Sign In"
             downloadBackupLabel={t.downloadBackup}
             importBackupLabel={t.importBackup}
+            isGoogleSignedIn={Boolean(fbUser)}
+            cloudStatus={cloudStatus}
+            cloudError={cloudError}
+            onSyncNow={() => {
+              if (fbUser) void syncFromCloud(fbUser);
+            }}
+            onUploadLocalToCloud={handleUploadLocalToCloud}
+            onSignInGoogle={() => setShowAuth(true)}
           />
         )}
       </main>

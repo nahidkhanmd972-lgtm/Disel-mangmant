@@ -2,12 +2,16 @@ import { useRef, useState } from 'react';
 import {
   Building2,
   CheckCircle2,
+  Cloud,
+  CloudOff,
   Download,
   Globe,
+  Loader2,
   LogOut,
   Mail,
   MessageCircle,
   Moon,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Sun,
@@ -32,6 +36,12 @@ interface SettingsViewProps {
   logoutLabel: string;
   downloadBackupLabel: string;
   importBackupLabel: string;
+  isGoogleSignedIn?: boolean;
+  cloudStatus?: 'idle' | 'syncing' | 'synced' | 'error';
+  cloudError?: string;
+  onSyncNow?: () => void;
+  onUploadLocalToCloud?: () => void;
+  onSignInGoogle?: () => void;
 }
 
 export function SettingsView({
@@ -48,6 +58,12 @@ export function SettingsView({
   onImportDB,
   onLogout,
   logoutLabel,
+  isGoogleSignedIn = false,
+  cloudStatus = 'idle',
+  cloudError = '',
+  onSyncNow,
+  onUploadLocalToCloud,
+  onSignInGoogle,
 }: SettingsViewProps) {
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
@@ -107,9 +123,18 @@ export function SettingsView({
       <section className="panel p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3.5 min-w-0">
-            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 to-blue-600 font-display text-base font-extrabold text-white shadow-sm">
-              {initials || 'U'}
-            </span>
+            {user.photoURL ? (
+              <img
+                src={user.photoURL}
+                alt={user.name}
+                referrerPolicy="no-referrer"
+                className="h-12 w-12 shrink-0 rounded-2xl border border-sky-400/40 object-cover shadow-sm"
+              />
+            ) : (
+              <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 to-blue-600 font-display text-base font-extrabold text-white shadow-sm">
+                {initials || 'U'}
+              </span>
+            )}
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-bold text-slate-900 dark:text-white">
@@ -117,7 +142,7 @@ export function SettingsView({
                 </h2>
                 <span className="inline-flex items-center gap-1 rounded-md bg-sky-500/12 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-sky-600 dark:text-sky-300">
                   <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                  {user.role === 'boss' ? 'Admin' : 'Operator'}
+                  {isGoogleSignedIn ? 'Google Account' : 'Local Mode'}
                 </span>
               </div>
               <p className="truncate text-xs text-slate-500 dark:text-slate-400">
@@ -132,9 +157,104 @@ export function SettingsView({
             className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs font-bold text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
           >
             <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-            {logoutLabel}
+            {isGoogleSignedIn ? 'Sign Out' : logoutLabel}
           </button>
         </div>
+      </section>
+
+      {/* 1B. Private Google Cloud Sync Card */}
+      <section className="panel space-y-3 px-5 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <span
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-white shadow-sm ${
+                isGoogleSignedIn
+                  ? 'bg-gradient-to-br from-sky-500 to-blue-600'
+                  : 'bg-slate-600'
+              }`}
+            >
+              {isGoogleSignedIn ? (
+                <Cloud className="h-5 w-5" aria-hidden="true" />
+              ) : (
+                <CloudOff className="h-5 w-5" aria-hidden="true" />
+              )}
+            </span>
+            <div className="min-w-0">
+              <div className="text-sm font-bold text-slate-900 dark:text-white">
+                {isGoogleSignedIn ? 'Private Cloud Backup' : 'Cloud Backup Off'}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {isGoogleSignedIn
+                  ? 'Your fuel records are private to your Google account.'
+                  : 'Sign in with Google to save your data securely online.'}
+              </p>
+            </div>
+          </div>
+
+          {isGoogleSignedIn ? (
+            <span
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold ${
+                cloudStatus === 'error'
+                  ? 'bg-rose-500/12 text-rose-600 dark:text-rose-300'
+                  : cloudStatus === 'syncing'
+                  ? 'bg-sky-500/12 text-sky-600 dark:text-sky-300'
+                  : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+              }`}
+            >
+              {cloudStatus === 'syncing' && (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              )}
+              {cloudStatus === 'syncing'
+                ? 'Syncing…'
+                : cloudStatus === 'error'
+                ? 'Sync Error'
+                : 'Synced'}
+            </span>
+          ) : (
+            onSignInGoogle && (
+              <button
+                type="button"
+                onClick={onSignInGoogle}
+                className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-white px-3.5 py-2 text-xs font-extrabold text-slate-900 shadow-sm ring-1 ring-slate-200 hover:bg-blue-50"
+              >
+                Sign in with Google
+              </button>
+            )
+          )}
+        </div>
+
+        {isGoogleSignedIn && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            {onSyncNow && (
+              <button
+                type="button"
+                disabled={cloudStatus === 'syncing'}
+                onClick={onSyncNow}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-600 hover:bg-sky-500/20 disabled:opacity-50 dark:text-sky-300"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Refresh from Cloud
+              </button>
+            )}
+            {onUploadLocalToCloud && (
+              <button
+                type="button"
+                disabled={cloudStatus === 'syncing'}
+                onClick={onUploadLocalToCloud}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
+              >
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                Upload Device Records
+              </button>
+            )}
+          </div>
+        )}
+
+        {cloudError && (
+          <p role="alert" className="text-xs font-medium text-rose-500 dark:text-rose-300">
+            {cloudError}
+          </p>
+        )}
       </section>
 
       {/* 2. Clean Nahid AI Status Card (Zero Technical Clutter) */}
