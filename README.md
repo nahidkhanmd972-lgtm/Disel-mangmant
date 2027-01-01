@@ -8,7 +8,7 @@ Commercial fleet diesel accounting web app with Excel-style multi-vehicle entry 
 2. Create a free account at [Render](https://render.com) (no credit card required).
 3. Click **New → Blueprint** (or **New → Web Service**) and select your GitHub repository.
    - If using **Web Service** manually:
-     - **Build Command:** `npm install --include=dev && npm run build`
+     - **Build Command:** `npm install --include=dev --legacy-peer-deps && npm run build`
      - **Start Command:** `npx tsx server.ts`
      - **Plan:** `Free`
 4. In Render **Environment Variables**, add your secret keys (never commit them to GitHub):
