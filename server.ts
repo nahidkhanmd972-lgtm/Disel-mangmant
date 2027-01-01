@@ -1,0 +1,870 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
+import {
+  extractJsonObject,
+  reconcileScanResults,
+  selectGroqVisionModel,
+  type RawVisionPayload,
+} from './src/utils/notebookScan';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+const isProd = process.env.NODE_ENV === 'production';
+
+app.use(express.json({ limit: '1mb' }));
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+interface FuelSnapshotRecord {
+  date: string;
+  receiptId: string;
+  prevMeter: number;
+  todayMeter: number;
+  dispensed: number;
+  vehSum: number;
+  fueledCount: number;
+  missingCount?: number;
+  missing?: string[];
+  dups?: string[];
+  openTank: number;
+  refill: number;
+  closeTank: number;
+  diff: number;
+  summary: string;
+  locked?: boolean;
+  entries?: Array<{
+    serial: number;
+    vehicle: string;
+    type: string;
+    liters: number;
+    time: string;
+  }>;
+}
+
+const GEMINI_MODEL = 'gemini-helium';
+const DEFAULT_GROQ_MODEL_FALLBACK = process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-120b';
+const SYSTEM_INSTRUCTION =
+  'You are Nahid AI, a precise fleet fuel accounting assistant for Nahid AI Fuel Manager. Never mention underlying AI providers, APIs, or models — always identify solely as Nahid AI. Answer strictly from the provided JSON fuel database. Never invent numbers, dates, vehicles, or totals. Reply in concise, clean plain text without markdown asterisks or hash symbols. Be helpful for fleet bosses and pump operators in English, Bengali, or Malay depending on the user question. If data is missing or zero, state that plainly.';
+
+const GROQ_PREFERRED_MODELS = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3.8-27b',
+  'qwen/qwen3-32b',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
+];
+
+const NON_CHAT_GROQ_RE = /(whisper|tts|playai|orpheus|guard|safeguard|embed|compound|rerank|distil)/i;
+
+let cachedGroqModels: { models: string[]; rawIds: string[]; fetchedAt: number } | null = null;
+const GROQ_MODELS_TTL_MS = 10 * 60 * 1000;
+
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+]);
+const MAX_IMAGE_BASE64_CHARS = 13_500_000; // ~10MB decoded binary
+
+type AIProviderId = 'gemini' | 'groq';
+type AIRequestMode = 'auto' | AIProviderId;
+
+interface ProviderCallError {
+  status: number;
+  message: string;
+}
+
+function getConfiguredProviders() {
+  const geminiConnected = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const groqConnected = Boolean(process.env.GROQ_API_KEY?.trim());
+  return { geminiConnected, groqConnected };
+}
+
+function rankGroqModels(rawIds: string[]): string[] {
+  const envPreferred = process.env.GROQ_MODEL?.trim();
+  const chatIds = rawIds.filter((id) => id && !NON_CHAT_GROQ_RE.test(id));
+  const pool = chatIds.length > 0 ? chatIds : rawIds.filter(Boolean);
+  const rank = (id: string) => {
+    if (envPreferred && id === envPreferred) return -1;
+    const exactIdx = GROQ_PREFERRED_MODELS.indexOf(id);
+    if (exactIdx !== -1) return exactIdx;
+    if (/gpt-oss-120b/i.test(id)) return 10;
+    if (/gpt-oss-20b/i.test(id)) return 11;
+    if (/qwen3/i.test(id)) return 12;
+    if (/llama-4/i.test(id)) return 13;
+    if (/llama-3\.3/i.test(id)) return 14;
+    if (/llama-3\.1/i.test(id)) return 15;
+    if (/llama/i.test(id)) return 20;
+    return 50;
+  };
+  return Array.from(new Set(pool)).sort((a, b) => rank(a) - rank(b));
+}
+
+async function resolveGroqModelCatalog(
+  apiKey: string,
+  forceRefresh = false
+): Promise<{ models: string[]; rawIds: string[] }> {
+  if (
+    !forceRefresh &&
+    cachedGroqModels &&
+    Date.now() - cachedGroqModels.fetchedAt < GROQ_MODELS_TTL_MS
+  ) {
+    return { models: cachedGroqModels.models, rawIds: cachedGroqModels.rawIds };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch('https://api.groq.com/openai/v1/models', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: controller.signal,
+    });
+    if (response.ok) {
+      const payload = (await response.json().catch(() => null)) as {
+        data?: Array<{ id?: string; active?: boolean }>;
+      } | null;
+      const rawIds = (payload?.data ?? [])
+        .filter((m) => m && typeof m.id === 'string' && m.active !== false)
+        .map((m) => m.id as string);
+      const ranked = rankGroqModels(rawIds);
+      if (ranked.length > 0) {
+        cachedGroqModels = { models: ranked, rawIds, fetchedAt: Date.now() };
+        return { models: ranked, rawIds };
+      }
+    }
+  } catch {
+    // Fall back to curated defaults if listing endpoint is briefly unavailable
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const fallback = rankGroqModels([DEFAULT_GROQ_MODEL_FALLBACK, ...GROQ_PREFERRED_MODELS]);
+  return { models: fallback, rawIds: [] };
+}
+
+async function resolveGroqModels(apiKey: string, forceRefresh = false): Promise<string[]> {
+  const catalog = await resolveGroqModelCatalog(apiKey, forceRefresh);
+  return catalog.models;
+}
+
+const NOTEBOOK_SCAN_SYSTEM_INSTRUCTION =
+  'You are an expert OCR assistant reading handwritten diesel fuel log notebooks for heavy machinery fleets. Extract ONLY entries that are actually visible in the photograph. NEVER invent, guess, or fabricate vehicle numbers, dates, or liter quantities. If any digit or vehicle label is smudged, faded, crossed out, or ambiguous, set confidence below 0.7, set needs_review to true, and briefly explain why in note. If a liter quantity cannot be read at all, set liters to null and needs_review to true. Ignore struck-through lines and summary total lines (extract only individual vehicle rows). Convert handwritten dates to YYYY-MM-DD only when unambiguous, otherwise null. Do NOT compute sums yourself; JavaScript handles all math.';
+
+const NOTEBOOK_SCAN_RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    date: {
+      type: 'string',
+      description: 'Date written on the page in YYYY-MM-DD format. Omit if missing or unclear.',
+    },
+    prev_meter: {
+      type: 'number',
+      description: 'Previous pump meter reading if clearly written. Omit if not shown.',
+    },
+    today_meter: {
+      type: 'number',
+      description: 'Current/today pump meter reading if clearly written. Omit if not shown.',
+    },
+    entries: {
+      type: 'array',
+      description: 'Individual vehicle diesel entries visible in the notebook photo.',
+      items: {
+        type: 'object',
+        properties: {
+          vehicle_number: {
+            type: 'string',
+            description: 'Machine or vehicle code, e.g. EX 301, DM 105, WL 208.',
+          },
+          vehicle_type: {
+            type: 'string',
+            description: 'Optional machine type if written (Excavator, Dumper, Dozer, etc.).',
+          },
+          liters: {
+            type: 'number',
+            description: 'Exact fuel quantity written for this vehicle. Omit if illegible.',
+          },
+          confidence: {
+            type: 'number',
+            description: 'Confidence score from 0.0 to 1.0.',
+          },
+          needs_review: {
+            type: 'boolean',
+            description: 'True if handwriting is unclear, ambiguous, or needs manual checking.',
+          },
+          note: {
+            type: 'string',
+            description: 'Optional short remark or handwriting uncertainty explanation.',
+          },
+        },
+        required: ['vehicle_number', 'confidence', 'needs_review'],
+      },
+    },
+  },
+  required: ['entries'],
+};
+
+async function scanWithGeminiVision(
+  mimeType: string,
+  base64Data: string,
+  unitLabel: 'Liters' | 'Gallons',
+  fleetHint: string[]
+): Promise<{ payload: RawVisionPayload; model: string }> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    const err: ProviderCallError = {
+      status: 503,
+      message: 'Nahid AI Smart Scanner is temporarily unavailable. Please try again later.',
+    };
+    throw err;
+  }
+
+  const fleetPrompt =
+    fleetHint.length > 0
+      ? `\nKnown fleet machine codes (use ONLY as reading reference, do not invent missing machines): ${fleetHint.join(', ')}.`
+      : '';
+
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timeoutHandle = setTimeout(() => {
+      const err: ProviderCallError = {
+        status: 504,
+        message: 'Nahid AI timed out reading this image. Try a clearer, well-lit photo.',
+      };
+      reject(err);
+    }, 45000);
+  });
+
+  try {
+    const interaction = await Promise.race([
+      ai.interactions.create({
+        model: GEMINI_MODEL,
+        system_instruction: NOTEBOOK_SCAN_SYSTEM_INSTRUCTION,
+        input: [
+          {
+            type: 'image',
+            mime_type: mimeType,
+            data: base64Data,
+          },
+          {
+            type: 'text',
+            text: `Read this handwritten fuel notebook page carefully. Extract every individual vehicle/machine entry and fuel quantity in ${unitLabel}.${fleetPrompt}\nReturn strictly the JSON object matching the schema.`,
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: NOTEBOOK_SCAN_RESPONSE_SCHEMA,
+        },
+        generation_config: { thinking_level: 'low' },
+        store: false,
+      }),
+      timeoutPromise,
+    ]).finally(() => {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+    });
+
+    const rawText = interaction.output_text?.trim() || '';
+    const parsed = extractJsonObject(rawText);
+    if (!parsed) {
+      const err: ProviderCallError = {
+        status: 502,
+        message: 'Nahid AI returned an unreadable format. Please try scanning again.',
+      };
+      throw err;
+    }
+    return { payload: parsed as RawVisionPayload, model: GEMINI_MODEL };
+  } catch (rawErr: unknown) {
+    if (
+      rawErr &&
+      typeof rawErr === 'object' &&
+      'status' in rawErr &&
+      typeof (rawErr as ProviderCallError).status === 'number'
+    ) {
+      throw rawErr;
+    }
+    const message = rawErr instanceof Error ? rawErr.message : 'Unexpected scanner error.';
+    if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
+      throw {
+        status: 403,
+        message: 'Nahid AI Smart Scanner is temporarily unavailable. Please contact support.',
+      } as ProviderCallError;
+    }
+    if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
+      throw {
+        status: 429,
+        message: 'Nahid AI is busy right now. Please wait a moment and try again.',
+      } as ProviderCallError;
+    }
+    throw {
+      status: 502,
+      message: 'Nahid AI could not scan this photo. Please try a clearer image.',
+    } as ProviderCallError;
+  }
+}
+
+async function scanWithGroqVision(
+  apiKey: string,
+  model: string,
+  mimeType: string,
+  base64Data: string,
+  unitLabel: 'Liters' | 'Gallons'
+): Promise<RawVisionPayload> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+
+  try {
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: NOTEBOOK_SCAN_SYSTEM_INSTRUCTION },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `Extract every handwritten vehicle/machine entry and fuel quantity in ${unitLabel} from this notebook image. Return ONLY valid JSON: {"date":"YYYY-MM-DD"|null,"entries":[{"vehicle_number":"EX 301","vehicle_type":null,"liters":60|null,"confidence":0.95,"needs_review":false,"note":""}]}. Never invent unclear numbers.`,
+              },
+              {
+                type: 'image_url',
+                image_url: { url: `data:${mimeType};base64,${base64Data}` },
+              },
+            ],
+          },
+        ],
+      }),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    const payload = (await response.json().catch(() => null)) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    } | null;
+    const rawContent = payload?.choices?.[0]?.message?.content?.trim() || '';
+    const parsed = extractJsonObject(rawContent);
+    if (!parsed) {
+      throw new Error('Invalid JSON from Groq Vision');
+    }
+    return parsed as RawVisionPayload;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callGeminiProvider(prompt: string): Promise<{ answer: string; model: string }> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    const err: ProviderCallError = {
+      status: 503,
+      message: 'Nahid AI is temporarily unavailable.',
+    };
+    throw err;
+  }
+
+  try {
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timeoutHandle = setTimeout(() => {
+        const err: ProviderCallError = {
+          status: 504,
+          message: 'Nahid AI took too long to respond. Please try again.',
+        };
+        reject(err);
+      }, 25000);
+    });
+
+    const interaction = await Promise.race([
+      ai.interactions.create({
+        model: GEMINI_MODEL,
+        system_instruction: SYSTEM_INSTRUCTION,
+        input: prompt,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+      }),
+      timeoutPromise,
+    ]).finally(() => {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+    });
+
+    const rawAnswer = interaction.output_text?.trim();
+    const answer = rawAnswer ? rawAnswer.replace(/\*\*/g, '') : '';
+    if (!answer) {
+      const err: ProviderCallError = {
+        status: 502,
+        message: 'Nahid AI did not return a response. Please try again.',
+      };
+      throw err;
+    }
+    return { answer, model: 'nahid-ai' };
+  } catch (rawErr: unknown) {
+    if (
+      rawErr &&
+      typeof rawErr === 'object' &&
+      'status' in rawErr &&
+      typeof (rawErr as ProviderCallError).status === 'number'
+    ) {
+      throw rawErr;
+    }
+    const message =
+      rawErr instanceof Error ? rawErr.message : 'Unexpected error reaching Nahid AI.';
+    if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
+      const err: ProviderCallError = {
+        status: 403,
+        message: 'Nahid AI is temporarily unavailable. Please contact support.',
+      };
+      throw err;
+    }
+    if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
+      const err: ProviderCallError = {
+        status: 429,
+        message: 'Nahid AI is busy right now. Please wait a moment and try again.',
+      };
+      throw err;
+    }
+    const err: ProviderCallError = {
+      status: 502,
+      message: 'Unable to reach Nahid AI right now. Please try again.',
+    };
+    throw err;
+  }
+}
+
+async function callSingleGroqModel(
+  apiKey: string,
+  model: string,
+  prompt: string
+): Promise<{ answer: string; model: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+
+  try {
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.2,
+        messages: [
+          { role: 'system', content: SYSTEM_INSTRUCTION },
+          { role: 'user', content: prompt },
+        ],
+      }),
+      signal: controller.signal,
+    });
+
+    const payload = (await response.json().catch(() => null)) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      error?: { message?: string; code?: string };
+    } | null;
+
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        const err: ProviderCallError = {
+          status: 403,
+          message: 'Nahid AI is temporarily unavailable. Please contact support.',
+        };
+        throw err;
+      }
+      if (response.status === 429) {
+        const err: ProviderCallError = {
+          status: 429,
+          message: 'Nahid AI is busy right now. Please wait a moment and try again.',
+        };
+        throw err;
+      }
+      const err: ProviderCallError = {
+        status: response.status === 404 ? 404 : 502,
+        message: 'Unable to reach Nahid AI right now. Please try again.',
+      };
+      throw err;
+    }
+
+    const rawAnswer = payload?.choices?.[0]?.message?.content?.trim();
+    const answer = rawAnswer ? rawAnswer.replace(/\*\*/g, '') : '';
+    if (!answer) {
+      const err: ProviderCallError = {
+        status: 502,
+        message: 'Nahid AI did not return a response. Please try again.',
+      };
+      throw err;
+    }
+    return { answer, model: 'nahid-ai' };
+  } catch (rawErr: unknown) {
+    if (
+      rawErr &&
+      typeof rawErr === 'object' &&
+      'status' in rawErr &&
+      typeof (rawErr as ProviderCallError).status === 'number'
+    ) {
+      throw rawErr;
+    }
+    if (rawErr instanceof Error && rawErr.name === 'AbortError') {
+      const err: ProviderCallError = {
+        status: 504,
+        message: 'Nahid AI took too long to respond. Please try again.',
+      };
+      throw err;
+    }
+    const err: ProviderCallError = {
+      status: 502,
+      message: 'Unable to reach Nahid AI right now. Please try again.',
+    };
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isModelUnavailableError(err: ProviderCallError): boolean {
+  return (
+    err.status === 404 ||
+    /does not exist|decommissioned|not have access|model.*not found|unsupported model/i.test(
+      err.message
+    )
+  );
+}
+
+async function callGroqProvider(prompt: string): Promise<{ answer: string; model: string }> {
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  if (!apiKey) {
+    const err: ProviderCallError = {
+      status: 503,
+      message: 'Nahid AI is temporarily unavailable.',
+    };
+    throw err;
+  }
+
+  let candidates = await resolveGroqModels(apiKey);
+  let lastErr: ProviderCallError | null = null;
+  let triedRefresh = false;
+
+  for (let i = 0; i < Math.min(candidates.length, 4); i++) {
+    const model = candidates[i];
+    try {
+      return await callSingleGroqModel(apiKey, model, prompt);
+    } catch (rawErr: unknown) {
+      const pErr = rawErr as ProviderCallError;
+      lastErr = pErr;
+      // Stop immediately on auth or rate limit errors
+      if (pErr.status === 403 || pErr.status === 429) {
+        throw pErr;
+      }
+      if (!triedRefresh && isModelUnavailableError(pErr)) {
+        triedRefresh = true;
+        const refreshed = await resolveGroqModels(apiKey, true);
+        candidates = refreshed.filter((m) => m !== model);
+        i = -1;
+        continue;
+      }
+      if (!isModelUnavailableError(pErr)) {
+        throw pErr;
+      }
+    }
+  }
+
+  throw lastErr ?? { status: 502, message: 'Nahid AI is temporarily unavailable.' };
+}
+
+app.get('/api/fuel-ai/status', async (_req, res) => {
+  const { geminiConnected, groqConnected } = getConfiguredProviders();
+  const groqKey = process.env.GROQ_API_KEY?.trim();
+  let groqVisionModel: string | null = null;
+  if (groqConnected && groqKey) {
+    const catalog = await resolveGroqModelCatalog(groqKey);
+    groqVisionModel = selectGroqVisionModel(catalog.rawIds);
+  }
+
+  const connected = geminiConnected || groqConnected;
+
+  res.json({
+    connected,
+    provider: 'Nahid AI',
+    model: 'nahid-ai',
+    providers: {
+      gemini: { connected: geminiConnected, model: '' },
+      groq: { connected: groqConnected, model: '' },
+    },
+    vision: {
+      gemini: geminiConnected,
+      groq: Boolean(groqVisionModel),
+      groqModel: null,
+    },
+  });
+});
+
+app.post('/api/scan-notebook', express.json({ limit: '12mb' }), async (req, res) => {
+  const { geminiConnected, groqConnected } = getConfiguredProviders();
+  if (!geminiConnected) {
+    res.status(503).json({
+      error: 'Nahid AI Smart Scanner is temporarily unavailable. Please try again later.',
+    });
+    return;
+  }
+
+  const rawImage = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64.trim() : '';
+  const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
+  const unitLabel: 'Liters' | 'Gallons' = req.body?.unit === 'Gallons' ? 'Gallons' : 'Liters';
+  const rawFleet: unknown[] = Array.isArray(req.body?.fleet) ? req.body.fleet : [];
+  const fleet: Array<{ no: string; type: string }> = rawFleet
+    .filter(
+      (f: unknown): f is { no: string; type: string } =>
+        Boolean(f) &&
+        typeof f === 'object' &&
+        typeof (f as { no?: unknown }).no === 'string' &&
+        typeof (f as { type?: unknown }).type === 'string'
+    )
+    .slice(0, 250)
+    .map((f: { no: string; type: string }) => ({
+      no: f.no.trim().slice(0, 40),
+      type: f.type.trim().slice(0, 40),
+    }))
+    .filter((f: { no: string; type: string }) => Boolean(f.no));
+
+  if (!rawImage) {
+    res.status(400).json({ error: 'Please upload a handwritten notebook photo to scan.' });
+    return;
+  }
+
+  let mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  let base64Data = rawImage;
+  const dataUrlMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/.exec(rawImage);
+  if (dataUrlMatch) {
+    mimeType = dataUrlMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataUrlMatch[1].toLowerCase();
+    base64Data = dataUrlMatch[2].replace(/\s+/g, '');
+  } else {
+    base64Data = rawImage.replace(/\s+/g, '');
+  }
+
+  if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
+    res.status(400).json({ error: 'Unsupported image format. Upload a JPEG, PNG, or WebP photo.' });
+    return;
+  }
+  if (base64Data.length < 100 || base64Data.length > MAX_IMAGE_BASE64_CHARS) {
+    res.status(400).json({ error: 'Image size must be under 10 MB.' });
+    return;
+  }
+  if (!/^[A-Za-z0-9+/=]+$/.test(base64Data)) {
+    res.status(400).json({ error: 'Invalid image encoding. Please choose another photo.' });
+    return;
+  }
+
+  try {
+    const fleetHint = fleet.slice(0, 80).map((f: { no: string; type: string }) => `${f.no} (${f.type})`);
+
+    // 1. Primary extraction with Gemini Vision
+    const geminiResult = await scanWithGeminiVision(mimeType, base64Data, unitLabel, fleetHint);
+
+    // 2. Optional secondary verification with Groq Vision (only if configured Groq account exposes a vision model)
+    let groqPayload: RawVisionPayload | null = null;
+    let groqVisionModel: string | null = null;
+    let groqError: string | undefined;
+
+    const groqKey = process.env.GROQ_API_KEY?.trim();
+    if (groqConnected && groqKey && req.body?.enableGroqVerify !== false) {
+      const catalog = await resolveGroqModelCatalog(groqKey);
+      groqVisionModel = selectGroqVisionModel(catalog.rawIds);
+      if (groqVisionModel) {
+        try {
+          groqPayload = await scanWithGroqVision(
+            groqKey,
+            groqVisionModel,
+            mimeType,
+            base64Data,
+            unitLabel
+          );
+        } catch {
+          groqError = 'Secondary visual check was skipped.';
+        }
+      }
+    }
+
+    // 3. Deterministic JavaScript reconciliation and exact sum calculation
+    const reconciled = reconcileScanResults({
+      gemini: geminiResult.payload,
+      groq: groqPayload,
+      fleet,
+      geminiModel: 'nahid-ai',
+      groqModel: groqVisionModel ? 'nahid-ai' : null,
+      groqError,
+    });
+
+    res.json(reconciled);
+  } catch (err: unknown) {
+    const pErr = err as ProviderCallError;
+    res.status(pErr.status || 502).json({
+      error: pErr.message || 'Unable to scan this notebook photo right now.',
+    });
+  }
+});
+
+app.post('/api/fuel-ai', async (req, res) => {
+  const { geminiConnected, groqConnected } = getConfiguredProviders();
+  if (!geminiConnected && !groqConnected) {
+    res.status(503).json({
+      error: 'Nahid AI is temporarily unavailable right now.',
+    });
+    return;
+  }
+
+  const question =
+    typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+  if (!question) {
+    res.status(400).json({ error: 'Please enter a question for Nahid AI.' });
+    return;
+  }
+  if (question.length > 1000) {
+    res.status(400).json({ error: 'Question must be 1000 characters or fewer.' });
+    return;
+  }
+
+  const rawProvider = req.body?.provider;
+  const requestedMode: AIRequestMode =
+    rawProvider === 'gemini' || rawProvider === 'groq' || rawProvider === 'auto'
+      ? rawProvider
+      : 'auto';
+
+  const snapshot = req.body?.snapshot as
+    | {
+        company?: unknown;
+        unit?: unknown;
+        tankBalance?: unknown;
+        meterTotal?: unknown;
+        fleetCount?: unknown;
+        records?: unknown;
+        refills?: unknown;
+      }
+    | undefined;
+
+  const safeRecords: FuelSnapshotRecord[] = Array.isArray(snapshot?.records)
+    ? (snapshot.records.slice(0, 14) as FuelSnapshotRecord[])
+    : [];
+
+  const safeRefills = Array.isArray(snapshot?.refills)
+    ? snapshot.refills.slice(0, 10)
+    : [];
+
+  const contextPayload = {
+    company: typeof snapshot?.company === 'string' ? snapshot.company.slice(0, 120) : 'Fleet Operations',
+    unit: snapshot?.unit === 'Gallons' ? 'Gallons' : 'Liters',
+    tankBalance: typeof snapshot?.tankBalance === 'number' ? snapshot.tankBalance : 0,
+    meterTotal: typeof snapshot?.meterTotal === 'number' ? snapshot.meterTotal : 0,
+    fleetCount: typeof snapshot?.fleetCount === 'number' ? snapshot.fleetCount : 0,
+    records: safeRecords,
+    recentRefills: safeRefills,
+  };
+
+  const prompt = `Fuel Database JSON:\n${JSON.stringify(contextPayload)}\n\nQuestion: ${question}`;
+
+  // Explicit single-provider selection reports that provider's status directly.
+  if (requestedMode === 'gemini' || requestedMode === 'groq') {
+    const providerId: AIProviderId = requestedMode;
+    const isAvailable = providerId === 'gemini' ? geminiConnected : groqConnected;
+    if (!isAvailable) {
+      res.status(503).json({
+        error: 'Nahid AI is temporarily unavailable right now.',
+      });
+      return;
+    }
+
+    try {
+      const result =
+        providerId === 'gemini'
+          ? await callGeminiProvider(prompt)
+          : await callGroqProvider(prompt);
+      res.json({
+        answer: result.answer,
+        provider: providerId,
+        model: result.model,
+      });
+      return;
+    } catch (err: unknown) {
+      const pErr = err as ProviderCallError;
+      res.status(pErr.status || 502).json({ error: pErr.message });
+      return;
+    }
+  }
+
+  // Auto mode tries Groq first (ultra-fast ~0.3s), then seamlessly falls back to Gemini.
+  const order: AIProviderId[] = [];
+  if (groqConnected) order.push('groq');
+  if (geminiConnected) order.push('gemini');
+
+  let lastError: ProviderCallError | null = null;
+  let failedProvider: AIProviderId | undefined;
+
+  for (const providerId of order) {
+    try {
+      const result =
+        providerId === 'gemini'
+          ? await callGeminiProvider(prompt)
+          : await callGroqProvider(prompt);
+      res.json({
+        answer: result.answer,
+        provider: providerId,
+        model: result.model,
+        ...(failedProvider ? { fallbackFrom: failedProvider } : {}),
+      });
+      return;
+    } catch (err: unknown) {
+      lastError = err as ProviderCallError;
+      failedProvider = providerId;
+    }
+  }
+
+  res.status(lastError?.status || 502).json({
+    error: lastError?.message || 'Unable to reach Nahid AI right now.',
+  });
+});
+
+async function startServer() {
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Nahid AI Fuel Manager server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

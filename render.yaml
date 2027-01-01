@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: nahid-ai-fuel-manager
+    runtime: node
+    plan: free
+    healthCheckPath: /
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npx tsx server.ts
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false

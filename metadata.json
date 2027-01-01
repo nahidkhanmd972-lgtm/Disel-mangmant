@@ -1,0 +1,6 @@
+{
+  "name": "Nahid AI Fuel Manager",
+  "description": "Smart fuel accounting for 200+ fleet vehicles with PIUSI meter chaining, tank inventory, PDF/CSV receipts, and AI reconciliation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,11 +1,43 @@
-<div align="center">
+# Nahid AI Fuel Manager
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Commercial fleet diesel accounting web app with Excel-style multi-vehicle entry (200+ rows), automatic meter chaining, tank refill & balance carry-forward, daily CSV/PDF receipts, PWA install support, and **Nahid AI** smart notebook scanning & Q&A.
 
-  <h1>Built with AI Studio</h2>
+## Free Standalone Website Link (No Billing / No Card)
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+1. Push this repository to **GitHub** (use the **GitHub** button inside AI Studio).
+2. Create a free account at [Render](https://render.com) (no credit card required).
+3. Click **New → Blueprint** (or **New → Web Service**) and select your GitHub repository.
+   - If using **Web Service** manually:
+     - **Build Command:** `npm install --include=dev && npm run build`
+     - **Start Command:** `npx tsx server.ts`
+     - **Plan:** `Free`
+4. In Render **Environment Variables**, add your secret keys (never commit them to GitHub):
+   - `NODE_ENV` = `production`
+   - `GEMINI_API_KEY` = *(your server key for Nahid AI & Smart Notebook Scanner)*
+   - `GROQ_API_KEY` = *(optional backup server key for faster Nahid AI replies)*
+5. Click **Deploy**. Your free standalone link (`https://...onrender.com`) opens directly in Chrome for everyone and can be installed on Android phones via **Install App / Add to Home Screen**.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+> Note: Render free web services sleep after ~15 minutes of inactivity. The first request after sleep takes 30–50 seconds to wake up.
 
-</div>
+## Local Development
+
+```bash
+npm install
+cp .env.example .env
+# Add your keys inside .env
+npm run dev
+```
+
+Open `http://localhost:3000`.
+
+## Production Check
+
+```bash
+npm run build
+NODE_ENV=production npx tsx server.ts
+```
+
+## Support
+
+- Email: nahidkhanmd972@gmail.com
+- WhatsApp: +60149627791
