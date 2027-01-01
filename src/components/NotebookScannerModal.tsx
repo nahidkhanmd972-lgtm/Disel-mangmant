@@ -7,6 +7,7 @@ import {
   Loader2,
   Plus,
   RotateCcw,
+  RotateCw,
   ScanLine,
   Sparkles,
   Trash2,
@@ -32,7 +33,8 @@ interface NotebookScannerModalProps {
   onLoadIntoCalculator: (draft: PendingScanDraft) => void;
 }
 
-const MAX_UPLOAD_EDGE_PX = 1600;
+const MAX_UPLOAD_EDGE_PX = 1200;
+const JPEG_QUALITY = 0.78;
 const ALLOWED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 async function compressNotebookImage(file: File): Promise<{
@@ -58,7 +60,7 @@ async function compressNotebookImage(file: File): Promise<{
     });
 
     const maxSide = Math.max(img.naturalWidth, img.naturalHeight);
-    if (maxSide <= MAX_UPLOAD_EDGE_PX && file.size <= 1_200_000) {
+    if (maxSide <= MAX_UPLOAD_EDGE_PX && file.size <= 350_000) {
       return {
         dataUrl: rawUrl,
         mimeType: mimeFallback,
@@ -83,7 +85,7 @@ async function compressNotebookImage(file: File): Promise<{
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, targetW, targetH);
     ctx.drawImage(img, 0, 0, targetW, targetH);
-    const compressedUrl = canvas.toDataURL('image/jpeg', 0.86);
+    const compressedUrl = canvas.toDataURL('image/jpeg', JPEG_QUALITY);
     const approxBytes = Math.round((compressedUrl.length * 3) / 4);
     return {
       dataUrl: compressedUrl,
@@ -99,6 +101,31 @@ async function compressNotebookImage(file: File): Promise<{
   }
 }
 
+async function rotateDataUrl90(dataUrl: string): Promise<{ dataUrl: string; sizeKb: number }> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Could not rotate image.'));
+    el.src = dataUrl;
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalHeight;
+  canvas.height = img.naturalWidth;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable.');
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate(Math.PI / 2);
+  ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+  const rotatedUrl = canvas.toDataURL('image/jpeg', JPEG_QUALITY);
+  const approxBytes = Math.round((rotatedUrl.length * 3) / 4);
+  return {
+    dataUrl: rotatedUrl,
+    sizeKb: Math.max(1, Math.round(approxBytes / 1024)),
+  };
+}
+
 export function NotebookScannerModal({
   open,
   db,
@@ -112,6 +139,8 @@ export function NotebookScannerModal({
   const [imageSizeKb, setImageSizeKb] = useState<number>(0);
   const [fileName, setFileName] = useState<string>('');
   const [scanning, setScanning] = useState(false);
+  const [rotating, setRotating] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [scanStage, setScanStage] = useState('');
   const [error, setError] = useState('');
   const [scanResult, setScanResult] = useState<NotebookScanResult | null>(null);
@@ -187,6 +216,22 @@ export function NotebookScannerModal({
     }
   };
 
+  const handleRotatePreview = async () => {
+    if (!previewUrl || scanning || rotating) return;
+    setRotating(true);
+    setError('');
+    try {
+      const rotated = await rotateDataUrl90(previewUrl);
+      setPreviewUrl(rotated.dataUrl);
+      setMimeType('image/jpeg');
+      setImageSizeKb(rotated.sizeKb);
+    } catch {
+      setError('Could not rotate this photo.');
+    } finally {
+      setRotating(false);
+    }
+  };
+
   const handleRunScan = async () => {
     if (!previewUrl) {
       setError('Upload or capture a handwritten notebook photo first.');
@@ -194,14 +239,16 @@ export function NotebookScannerModal({
     }
     setError('');
     setScanning(true);
+    setElapsedSec(0);
     setScanStage('Nahid AI is reading your notebook…');
 
-    const stageTimer = window.setTimeout(() => {
-      setScanStage('Verifying rows & calculating exact totals…');
-    }, 3500);
+    const startedAt = Date.now();
+    const tickTimer = window.setInterval(() => {
+      setElapsedSec(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 500);
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 65000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 35000);
 
     try {
       const response = await fetch('/api/scan-notebook', {
@@ -230,13 +277,14 @@ export function NotebookScannerModal({
       const isTimeout = err instanceof Error && err.name === 'AbortError';
       setError(
         isTimeout
-          ? 'Scanning took too long. Try a closer, well-lit photo.'
-          : 'Could not reach the scanner server. Please try again.'
+          ? 'Scanning took too long. Rotate upright or take a closer photo.'
+          : 'Could not reach Nahid AI. Please check your connection.'
       );
     } finally {
-      window.clearTimeout(stageTimer);
+      window.clearInterval(tickTimer);
       window.clearTimeout(timeoutId);
       setScanning(false);
+      setElapsedSec(0);
       setScanStage('');
     }
   };
@@ -394,17 +442,27 @@ export function NotebookScannerModal({
                       className="mx-auto max-h-64 rounded-xl border border-blue-400/35 object-contain"
                     />
                     <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-blue-200">
-                      <span className="truncate max-w-[220px] font-semibold text-white">
+                      <span className="truncate max-w-[160px] font-semibold text-white">
                         {fileName}
                       </span>
-                      <span>· {imageSizeKb} KB ready</span>
+                      <span>· {imageSizeKb} KB</span>
                       <button
                         type="button"
+                        disabled={rotating || scanning}
+                        onClick={() => void handleRotatePreview()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                      >
+                        <RotateCw className="h-3 w-3" aria-hidden="true" />
+                        Rotate 90°
+                      </button>
+                      <button
+                        type="button"
+                        disabled={scanning}
                         onClick={resetScanner}
-                        className="inline-flex items-center gap-1 rounded-lg border border-blue-400/35 px-2.5 py-1 font-semibold text-sky-200 hover:bg-white/10"
+                        className="inline-flex items-center gap-1 rounded-lg border border-blue-400/35 px-2.5 py-1 font-semibold text-sky-200 hover:bg-white/10 disabled:opacity-50"
                       >
                         <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                        Change Photo
+                        Change
                       </button>
                     </div>
                   </div>
@@ -475,7 +533,8 @@ export function NotebookScannerModal({
                   {scanning ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      {scanStage || 'Scanning notebook…'}
+                      {scanStage || 'Scanning…'}
+                      {elapsedSec > 0 ? ` (${elapsedSec}s)` : ''}
                     </>
                   ) : (
                     <>

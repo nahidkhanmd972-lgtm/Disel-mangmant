@@ -37,15 +37,31 @@ function vehicleMatchKey(raw: string): string {
   return normalizeVehicleCode(raw).replace(/[^A-Z0-9]/g, '');
 }
 
-/** Validate YYYY-MM-DD dates; return null for ambiguous or invalid strings. */
+/** Validate YYYY-MM-DD and common handwritten DD.MM.YY / DD/MM/YYYY dates; return null for ambiguous or invalid strings. */
 export function normalizeScanDate(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
-  if (!match) return null;
-  const y = Number(match[1]);
-  const m = Number(match[2]);
-  const d = Number(match[3]);
+
+  let y: number;
+  let m: number;
+  let d: number;
+
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  const dmyMatch = /^(\d{1,2})[./-](\d{1,2})[./-](\d{2}|\d{4})$/.exec(trimmed);
+
+  if (isoMatch) {
+    y = Number(isoMatch[1]);
+    m = Number(isoMatch[2]);
+    d = Number(isoMatch[3]);
+  } else if (dmyMatch) {
+    d = Number(dmyMatch[1]);
+    m = Number(dmyMatch[2]);
+    const rawYear = Number(dmyMatch[3]);
+    y = dmyMatch[3].length === 2 ? 2000 + rawYear : rawYear;
+  } else {
+    return null;
+  }
+
   if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
   const dt = new Date(Date.UTC(y, m - 1, d));
   if (
@@ -55,7 +71,7 @@ export function normalizeScanDate(raw: unknown): string | null {
   ) {
     return null;
   }
-  return trimmed;
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
 export function parseNullableNumber(raw: unknown): number | null {

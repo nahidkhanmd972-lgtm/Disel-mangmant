@@ -17,7 +17,13 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
-app.use(express.json({ limit: '1mb' }));
+app.use((req, res, next) => {
+  if (req.path === '/api/scan-notebook') {
+    next();
+    return;
+  }
+  express.json({ limit: '1mb' })(req, res, next);
+});
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -51,6 +57,7 @@ interface FuelSnapshotRecord {
 }
 
 const GEMINI_MODEL = 'gemini-helium';
+const GEMINI_FAST_SCAN_MODEL = 'gemini-3.5-flash-lite';
 const DEFAULT_GROQ_MODEL_FALLBACK = process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-120b';
 const SYSTEM_INSTRUCTION =
   'You are Nahid AI, a precise fleet fuel accounting assistant for Nahid AI Fuel Manager. Never mention underlying AI providers, APIs, or models — always identify solely as Nahid AI. Answer strictly from the provided JSON fuel database. Never invent numbers, dates, vehicles, or totals. Reply in concise, clean plain text without markdown asterisks or hash symbols. Be helpful for fleet bosses and pump operators in English, Bengali, or Malay depending on the user question. If data is missing or zero, state that plainly.';
@@ -162,7 +169,7 @@ async function resolveGroqModels(apiKey: string, forceRefresh = false): Promise<
 }
 
 const NOTEBOOK_SCAN_SYSTEM_INSTRUCTION =
-  'You are an expert OCR assistant reading handwritten diesel fuel log notebooks for heavy machinery fleets. Extract ONLY entries that are actually visible in the photograph. NEVER invent, guess, or fabricate vehicle numbers, dates, or liter quantities. If any digit or vehicle label is smudged, faded, crossed out, or ambiguous, set confidence below 0.7, set needs_review to true, and briefly explain why in note. If a liter quantity cannot be read at all, set liters to null and needs_review to true. Ignore struck-through lines and summary total lines (extract only individual vehicle rows). Convert handwritten dates to YYYY-MM-DD only when unambiguous, otherwise null. Do NOT compute sums yourself; JavaScript handles all math.';
+  'You are an expert OCR assistant reading handwritten diesel fuel log notebooks (including sideways/rotated photos) for heavy machinery fleets. Extract ONLY entries that are actually visible in the photograph. NEVER invent, guess, or fabricate vehicle numbers, dates, or liter quantities. If any digit or vehicle label is smudged, faded, crossed out, or ambiguous, set confidence below 0.7, set needs_review to true, and briefly explain why in note. If a liter quantity cannot be read at all, set liters to null and needs_review to true. Ignore struck-through lines and summary total lines (extract only individual vehicle rows). Convert handwritten dates (such as DD.MM.YY or DD/MM/YYYY) to YYYY-MM-DD when unambiguous, otherwise omit. Do NOT compute sums yourself; JavaScript handles all math.';
 
 const NOTEBOOK_SCAN_RESPONSE_SCHEMA = {
   type: 'object',
@@ -234,24 +241,24 @@ async function scanWithGeminiVision(
 
   const fleetPrompt =
     fleetHint.length > 0
-      ? `\nKnown fleet machine codes (use ONLY as reading reference, do not invent missing machines): ${fleetHint.join(', ')}.`
+      ? `\nFleet codes reference: ${fleetHint.join(', ')}.`
       : '';
 
-  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
-    timeoutHandle = setTimeout(() => {
-      const err: ProviderCallError = {
-        status: 504,
-        message: 'Nahid AI timed out reading this image. Try a clearer, well-lit photo.',
-      };
-      reject(err);
-    }, 45000);
-  });
+  const runModelScan = async (modelId: string, timeoutMs: number): Promise<RawVisionPayload> => {
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timeoutHandle = setTimeout(() => {
+        const err: ProviderCallError = {
+          status: 504,
+          message: 'Nahid AI timed out reading this image. Try a clearer, well-lit photo.',
+        };
+        reject(err);
+      }, timeoutMs);
+    });
 
-  try {
     const interaction = await Promise.race([
       ai.interactions.create({
-        model: GEMINI_MODEL,
+        model: modelId,
         system_instruction: NOTEBOOK_SCAN_SYSTEM_INSTRUCTION,
         input: [
           {
@@ -261,7 +268,7 @@ async function scanWithGeminiVision(
           },
           {
             type: 'text',
-            text: `Read this handwritten fuel notebook page carefully. Extract every individual vehicle/machine entry and fuel quantity in ${unitLabel}.${fleetPrompt}\nReturn strictly the JSON object matching the schema.`,
+            text: `Extract date, meter readings if shown, and every individual vehicle entry in ${unitLabel}.${fleetPrompt}\nReturn JSON only.`,
           },
         ],
         response_format: {
@@ -269,7 +276,7 @@ async function scanWithGeminiVision(
           mime_type: 'application/json',
           schema: NOTEBOOK_SCAN_RESPONSE_SCHEMA,
         },
-        generation_config: { thinking_level: 'low' },
+        generation_config: { thinking_level: 'minimal' },
         store: false,
       }),
       timeoutPromise,
@@ -280,13 +287,31 @@ async function scanWithGeminiVision(
     const rawText = interaction.output_text?.trim() || '';
     const parsed = extractJsonObject(rawText);
     if (!parsed) {
-      const err: ProviderCallError = {
+      throw {
         status: 502,
         message: 'Nahid AI returned an unreadable format. Please try scanning again.',
-      };
-      throw err;
+      } as ProviderCallError;
     }
-    return { payload: parsed as RawVisionPayload, model: GEMINI_MODEL };
+    return parsed as RawVisionPayload;
+  };
+
+  try {
+    try {
+      const payload = await runModelScan(GEMINI_FAST_SCAN_MODEL, 18000);
+      return { payload, model: GEMINI_FAST_SCAN_MODEL };
+    } catch (fastErr: unknown) {
+      const msg = fastErr instanceof Error ? fastErr.message : '';
+      if (
+        msg.includes('API_KEY_INVALID') ||
+        msg.includes('PERMISSION_DENIED') ||
+        msg.includes('RESOURCE_EXHAUSTED') ||
+        msg.includes('429')
+      ) {
+        throw fastErr;
+      }
+      const fallbackPayload = await runModelScan(GEMINI_MODEL, 25000);
+      return { payload: fallbackPayload, model: GEMINI_MODEL };
+    }
   } catch (rawErr: unknown) {
     if (
       rawErr &&
@@ -676,34 +701,47 @@ app.post('/api/scan-notebook', express.json({ limit: '12mb' }), async (req, res)
   }
 
   try {
-    const fleetHint = fleet.slice(0, 80).map((f: { no: string; type: string }) => `${f.no} (${f.type})`);
-
-    // 1. Primary extraction with Gemini Vision
-    const geminiResult = await scanWithGeminiVision(mimeType, base64Data, unitLabel, fleetHint);
-
-    // 2. Optional secondary verification with Groq Vision (only if configured Groq account exposes a vision model)
-    let groqPayload: RawVisionPayload | null = null;
-    let groqVisionModel: string | null = null;
-    let groqError: string | undefined;
+    const fleetHint = fleet.slice(0, 40).map((f: { no: string; type: string }) => f.no);
 
     const groqKey = process.env.GROQ_API_KEY?.trim();
-    if (groqConnected && groqKey && req.body?.enableGroqVerify !== false) {
-      const catalog = await resolveGroqModelCatalog(groqKey);
-      groqVisionModel = selectGroqVisionModel(catalog.rawIds);
-      if (groqVisionModel) {
-        try {
-          groqPayload = await scanWithGroqVision(
-            groqKey,
-            groqVisionModel,
-            mimeType,
-            base64Data,
-            unitLabel
-          );
-        } catch {
-          groqError = 'Secondary visual check was skipped.';
-        }
+    const shouldCheckGroq = Boolean(groqConnected && groqKey && req.body?.enableGroqVerify !== false);
+
+    // Run primary fast extraction and optional secondary vision check in parallel so total wait stays minimal.
+    const secondaryTask = (async (): Promise<{
+      payload: RawVisionPayload | null;
+      model: string | null;
+      error?: string;
+    }> => {
+      if (!shouldCheckGroq || !groqKey) {
+        return { payload: null, model: null };
       }
-    }
+      try {
+        const catalog = await resolveGroqModelCatalog(groqKey);
+        const visionModel = selectGroqVisionModel(catalog.rawIds);
+        if (!visionModel) {
+          return { payload: null, model: null };
+        }
+        const payload = await scanWithGroqVision(
+          groqKey,
+          visionModel,
+          mimeType,
+          base64Data,
+          unitLabel
+        );
+        return { payload, model: visionModel };
+      } catch {
+        return { payload: null, model: null, error: 'Secondary visual check was skipped.' };
+      }
+    })();
+
+    const [geminiResult, secondaryResult] = await Promise.all([
+      scanWithGeminiVision(mimeType, base64Data, unitLabel, fleetHint),
+      secondaryTask,
+    ]);
+
+    const groqPayload = secondaryResult.payload;
+    const groqVisionModel = secondaryResult.model;
+    const groqError = secondaryResult.error;
 
     // 3. Deterministic JavaScript reconciliation and exact sum calculation
     const reconciled = reconcileScanResults({

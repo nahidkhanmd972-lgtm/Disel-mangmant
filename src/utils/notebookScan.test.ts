@@ -85,9 +85,11 @@ test('extractJsonObject handles fenced markdown JSON cleanly', () => {
   assert.deepEqual(parsed, { date: '2026-12-31', entries: [] });
 });
 
-test('normalizeScanDate rejects invalid calendar dates', () => {
+test('normalizeScanDate rejects invalid calendar dates and parses handwritten DD.MM.YY', () => {
   assert.equal(normalizeScanDate('2026-02-30'), null);
   assert.equal(normalizeScanDate('2026-12-31'), '2026-12-31');
+  assert.equal(normalizeScanDate('22.12.26'), '2026-12-22');
+  assert.equal(normalizeScanDate('05/01/2027'), '2027-01-05');
 });
 
 test('selectGroqVisionModel skips text-only models and picks Llama 4 Scout when available', () => {
