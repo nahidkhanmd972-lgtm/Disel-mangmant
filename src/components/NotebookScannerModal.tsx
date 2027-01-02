@@ -34,8 +34,8 @@ interface NotebookScannerModalProps {
   onLoadIntoCalculator: (draft: PendingScanDraft) => void;
 }
 
-const MAX_UPLOAD_EDGE_PX = 1200;
-const JPEG_QUALITY = 0.78;
+const MAX_UPLOAD_EDGE_PX = 1024;
+const JPEG_QUALITY = 0.76;
 const ALLOWED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 async function compressNotebookImage(file: File): Promise<{
@@ -147,13 +147,14 @@ export function NotebookScannerModal({
   const [scanResult, setScanResult] = useState<NotebookScanResult | null>(null);
   const [editedDate, setEditedDate] = useState<string>(today);
   const [editedEntries, setEditedEntries] = useState<NotebookScanEntry[]>([]);
+  const [doubleCheck, setDoubleCheck] = useState(false);
   const [showJson, setShowJson] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
 
   const abbr = unitAbbr(db.unit);
-  const scannerReady = Boolean(aiStatus.vision?.gemini ?? aiStatus.connected);
+  const scannerReady = Boolean(aiStatus.vision?.gemini || aiStatus.vision?.groq || aiStatus.connected);
 
   useEffect(() => {
     if (!open) return;
@@ -249,7 +250,7 @@ export function NotebookScannerModal({
     }, 500);
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 35000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 22000);
 
     try {
       const response = await fetch('/api/scan-notebook', {
@@ -260,7 +261,7 @@ export function NotebookScannerModal({
           mimeType,
           unit: db.unit,
           fleet: db.fleet,
-          enableGroqVerify: true,
+          enableGroqVerify: doubleCheck,
         }),
         signal: controller.signal,
       });
@@ -525,25 +526,37 @@ export function NotebookScannerModal({
               </div>
 
               {previewUrl && (
-                <button
-                  type="button"
-                  disabled={scanning || !scannerReady}
-                  onClick={() => void handleRunScan()}
-                  className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#18C964] to-[#0FA653] px-5 py-3 text-sm font-extrabold text-white shadow-[0_8px_24px_rgba(24,201,100,0.28)] hover:from-[#22D970] hover:to-[#12B85D] disabled:opacity-60"
-                >
-                  {scanning ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      {scanStage || 'Scanning…'}
-                      {elapsedSec > 0 ? ` (${elapsedSec}s)` : ''}
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="h-4 w-4" aria-hidden="true" />
-                      Scan Notebook with Nahid AI
-                    </>
-                  )}
-                </button>
+                <div className="space-y-2.5">
+                  <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-blue-400/25 bg-[#091D42] px-3 py-2 text-xs text-blue-100/90">
+                    <span>Double-check handwriting (2x verify, slightly slower)</span>
+                    <input
+                      type="checkbox"
+                      checked={doubleCheck}
+                      disabled={scanning}
+                      onChange={(e) => setDoubleCheck(e.target.checked)}
+                      className="h-4 w-4 rounded accent-emerald-500"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={scanning || !scannerReady}
+                    onClick={() => void handleRunScan()}
+                    className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#18C964] to-[#0FA653] px-5 py-3 text-sm font-extrabold text-white shadow-[0_8px_24px_rgba(24,201,100,0.28)] hover:from-[#22D970] hover:to-[#12B85D] disabled:opacity-60"
+                  >
+                    {scanning ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                        {scanStage || 'Scanning…'}
+                        {elapsedSec > 0 ? ` (${elapsedSec}s)` : ''}
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-4 w-4" aria-hidden="true" />
+                        {doubleCheck ? 'Scan & Double-Check' : 'Fast Scan with Nahid AI'}
+                      </>
+                    )}
+                  </button>
+                </div>
               )}
 
               <p className="text-center text-[11px] text-blue-200/70">
