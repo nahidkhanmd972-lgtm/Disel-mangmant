@@ -127,3 +127,34 @@ test('computeScanTotal and scanEntriesToFuelRows preserve exact JS sums and revi
     150
   );
 });
+
+test('reconcileScanResults rejects non-fuel photos and ignores secondary guesses', () => {
+  const rejected = reconcileScanResults({
+    gemini: {
+      is_fuel_log: false,
+      rejection_reason: 'This is a selfie photo, not a fuel log notebook.',
+      entries: [{ vehicle_number: 'FAKE 1', liters: 50, confidence: 0.2 }],
+    },
+    groq: {
+      entries: [{ vehicle_number: 'EX 301', liters: 90, confidence: 0.4 }],
+    },
+    fleet: FLEET,
+    geminiModel: 'nahid-ai',
+    groqModel: 'nahid-ai',
+  });
+  assert.equal(rejected.is_fuel_log, false);
+  assert.equal(rejected.entries.length, 0);
+  assert.equal(rejected.total_liters, 0);
+  assert.equal(rejected.groq_verification.status, 'skipped');
+  assert.match(rejected.rejection_reason ?? '', /selfie/i);
+
+  const empty = reconcileScanResults({
+    gemini: { entries: [] },
+    groq: null,
+    fleet: FLEET,
+    geminiModel: 'nahid-ai',
+    groqModel: null,
+  });
+  assert.equal(empty.is_fuel_log, false);
+  assert.equal(empty.entries.length, 0);
+});

@@ -9,6 +9,7 @@ import {
   RotateCcw,
   RotateCw,
   ScanLine,
+  ShieldAlert,
   Sparkles,
   Trash2,
   Upload,
@@ -551,8 +552,61 @@ export function NotebookScannerModal({
             </div>
           )}
 
+          {/* Rejected / Non-Fuel Photo Screen */}
+          {scanResult && scanResult.is_fuel_log === false && (
+            <div
+              role="alert"
+              data-testid="scanner-rejected-card"
+              className="space-y-4 rounded-2xl border border-rose-400/50 bg-rose-950/35 p-5 text-center"
+            >
+              <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/40">
+                <ShieldAlert className="h-7 w-7" aria-hidden="true" />
+              </span>
+              <div className="space-y-1.5">
+                <h3 className="font-display text-base font-extrabold text-white">
+                  Not a Fuel Log Photo · স্ক্যান বন্ধ করা হয়েছে
+                </h3>
+                <p className="mx-auto max-w-md text-xs leading-relaxed text-rose-100/90">
+                  {scanResult.rejection_reason ||
+                    'This photo does not contain vehicle numbers, diesel liters, or pump meter readings.'}
+                </p>
+                <p className="mx-auto max-w-md text-[11px] text-rose-200/80">
+                  শুধুমাত্র গাড়ির নাম্বার, তেলের লিটার বা খাতার/মিটারের পরিষ্কার ছবি দিন। কোনো ডেটা যোগ করা হয়নি।
+                </p>
+              </div>
+              {previewUrl && (
+                <img
+                  src={previewUrl}
+                  alt="Rejected non-fuel photo preview"
+                  className="mx-auto max-h-40 rounded-xl border border-rose-400/35 object-contain opacity-80"
+                />
+              )}
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetScanner();
+                    window.setTimeout(() => cameraInputRef.current?.click(), 50);
+                  }}
+                  className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-emerald-400"
+                >
+                  <Camera className="h-4 w-4" aria-hidden="true" />
+                  Take Fuel Photo
+                </button>
+                <button
+                  type="button"
+                  onClick={resetScanner}
+                  className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-rose-300/40 bg-white/10 px-4 py-2 text-xs font-bold text-white hover:bg-white/15"
+                >
+                  <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                  Choose Another Image
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Step 2: Review Extracted Rows + Exact JS Math */}
-          {scanResult && (
+          {scanResult && scanResult.is_fuel_log !== false && (
             <div className="space-y-3">
               {/* Summary Strip */}
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -780,7 +834,7 @@ export function NotebookScannerModal({
             Cancel
           </button>
 
-          {scanResult && (
+          {scanResult && scanResult.is_fuel_log !== false && (
             <button
               type="button"
               onClick={handleLoadIntoCalculator}

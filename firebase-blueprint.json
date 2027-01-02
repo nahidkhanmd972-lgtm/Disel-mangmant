@@ -57,6 +57,16 @@
           "type": "array",
           "description": "Bounded list of saved fleet vehicles (max 250)."
         },
+        "tanks": {
+          "type": "array",
+          "description": "Bounded list of independent fuel storage tanks (max 20)."
+        },
+        "activeTankId": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Currently selected tank identifier."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -85,6 +95,11 @@
           "maxLength": 10,
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
         },
+        "tankId": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "receiptId": {
           "type": "string",
           "maxLength": 64
@@ -92,6 +107,7 @@
         "prevMeter": { "type": "number" },
         "todayMeter": { "type": "number" },
         "dispensed": { "type": "number" },
+        "meterRollover": { "type": "boolean" },
         "entries": { "type": "array" },
         "vehSum": { "type": "number" },
         "fueledCount": { "type": "number" },
@@ -152,6 +168,13 @@
         "qty": { "type": "number" },
         "supplier": { "type": "string", "maxLength": 120 },
         "remarks": { "type": "string", "maxLength": 240 },
+        "tankId": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "verified": { "type": "boolean" },
+        "verifiedAt": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

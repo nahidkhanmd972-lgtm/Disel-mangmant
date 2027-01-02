@@ -29,19 +29,34 @@ export interface FuelRow {
   needsReview?: boolean;
 }
 
+export interface FuelTank {
+  id: string;
+  name: string;
+  capacity: number;
+  openingTankSeed: number;
+  meterTotal: number;
+  tankBalance: number;
+  note?: string;
+  active?: boolean;
+}
+
 export interface Refill {
   id: string;
+  tankId?: string;
   date: string;
   time?: string;
   qty: number;
   supplier: string;
   remarks?: string;
+  verified?: boolean;
+  verifiedAt?: string;
 }
 
 export interface TankDaySummary {
   date: string;
   openingBalance: number;
   newRefill: number;
+  pendingRefill?: number;
   totalAvailable: number;
   dispensedToday: number;
   closingBalance: number;
@@ -49,10 +64,12 @@ export interface TankDaySummary {
 
 export interface DayRec {
   date: string;
+  tankId?: string;
   receiptId: string;
   prevMeter: number;
   todayMeter: number;
   dispensed: number;
+  meterRollover?: boolean;
   entries: FuelRow[];
   vehSum: number;
   fueledCount: number;
@@ -64,6 +81,29 @@ export interface DayRec {
   diff: number;
   summary: string;
   locked?: boolean;
+}
+
+export type FuelAlertSeverity = 'critical' | 'warning' | 'info';
+export type FuelAlertCode =
+  | 'shortage'
+  | 'over'
+  | 'low_stock'
+  | 'over_capacity'
+  | 'pending_refill'
+  | 'usage_spike'
+  | 'meter_rollover';
+
+export interface FuelAlert {
+  id: string;
+  tankId: string;
+  tankName: string;
+  severity: FuelAlertSeverity;
+  code: FuelAlertCode;
+  titleEn: string;
+  titleBn: string;
+  detailEn: string;
+  detailBn: string;
+  delta?: number;
 }
 
 export type AiProviderId = 'gemini' | 'groq';
@@ -112,6 +152,8 @@ export interface GroqVerificationInfo {
 }
 
 export interface NotebookScanResult {
+  is_fuel_log?: boolean;
+  rejection_reason?: string;
   date: string | null;
   entries: NotebookScanEntry[];
   total_liters: number;
@@ -141,6 +183,8 @@ export interface DB {
   tankBalance: number;
   tankCapacity?: number;
   openingTankSeed?: number;
+  tanks?: FuelTank[];
+  activeTankId?: string;
   aiPrimary?: AiProviderMode;
   apkUrl: string;
   fleet: FleetVehicle[];

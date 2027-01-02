@@ -169,11 +169,19 @@ async function resolveGroqModels(apiKey: string, forceRefresh = false): Promise<
 }
 
 const NOTEBOOK_SCAN_SYSTEM_INSTRUCTION =
-  'You are an expert OCR assistant reading handwritten diesel fuel log notebooks (including sideways/rotated photos) for heavy machinery fleets. Extract ONLY entries that are actually visible in the photograph. NEVER invent, guess, or fabricate vehicle numbers, dates, or liter quantities. If any digit or vehicle label is smudged, faded, crossed out, or ambiguous, set confidence below 0.7, set needs_review to true, and briefly explain why in note. If a liter quantity cannot be read at all, set liters to null and needs_review to true. Ignore struck-through lines and summary total lines (extract only individual vehicle rows). Convert handwritten dates (such as DD.MM.YY or DD/MM/YYYY) to YYYY-MM-DD when unambiguous, otherwise omit. Do NOT compute sums yourself; JavaScript handles all math.';
+  'You are a strict OCR gatekeeper for a diesel fuel log manager app. STEP 1 — VALIDATE FIRST: Decide if the photo genuinely shows a handwritten or printed fuel logbook, vehicle/machine diesel entry sheet, pump meter reading, or diesel delivery receipt/slip containing vehicle numbers, fuel liters/gallons, or pump meter numbers. If the photo is ANYTHING ELSE (selfie, person, face, food, animal, scenery, building, vehicle exterior only, unrelated screenshot, meme, blank/pitch-black/unreadable blur, or random object), IMMEDIATELY set is_fuel_log to false, set entries to [], omit date/prev_meter/today_meter, and write a short polite rejection_reason saying what kind of image it appears to be and asking for a fuel log notebook photo. Do NOT extract random words or numbers from unrelated images. STEP 2 — ONLY WHEN is_fuel_log IS true: Extract ONLY visible individual vehicle entries (including sideways/rotated notebook pages). NEVER invent, guess, or fabricate vehicle numbers, dates, or liter quantities. If any digit or vehicle label is smudged, faded, crossed out, or ambiguous, set confidence below 0.7, set needs_review to true, and briefly explain why in note. If a liter quantity cannot be read at all, set liters to null and needs_review to true. Ignore struck-through lines and summary total lines. Convert handwritten dates (such as DD.MM.YY or DD/MM/YYYY) to YYYY-MM-DD when unambiguous, otherwise omit. Do NOT compute sums yourself; JavaScript handles all math.';
 
 const NOTEBOOK_SCAN_RESPONSE_SCHEMA = {
   type: 'object',
   properties: {
+    is_fuel_log: {
+      type: 'boolean',
+      description: 'True ONLY if the image is a fuel notebook, diesel log sheet, receipt, or pump meter reading. False for selfies, scenery, objects, unrelated docs, or blank/random photos.',
+    },
+    rejection_reason: {
+      type: 'string',
+      description: 'Required when is_fuel_log is false: brief plain-language explanation of why the photo was rejected (e.g. random outdoor photo, not a fuel notebook).',
+    },
     date: {
       type: 'string',
       description: 'Date written on the page in YYYY-MM-DD format. Omit if missing or unclear.',
@@ -188,7 +196,7 @@ const NOTEBOOK_SCAN_RESPONSE_SCHEMA = {
     },
     entries: {
       type: 'array',
-      description: 'Individual vehicle diesel entries visible in the notebook photo.',
+      description: 'Individual vehicle diesel entries visible in the notebook photo. Must be empty [] when is_fuel_log is false.',
       items: {
         type: 'object',
         properties: {
@@ -221,7 +229,7 @@ const NOTEBOOK_SCAN_RESPONSE_SCHEMA = {
       },
     },
   },
-  required: ['entries'],
+  required: ['is_fuel_log', 'entries'],
 };
 
 async function scanWithGeminiVision(
@@ -268,7 +276,7 @@ async function scanWithGeminiVision(
           },
           {
             type: 'text',
-            text: `Extract date, meter readings if shown, and every individual vehicle entry in ${unitLabel}.${fleetPrompt}\nReturn JSON only.`,
+            text: `First verify if this photo is a real fuel log/notebook/vehicle diesel list/pump meter reading. If NOT, set is_fuel_log=false, entries=[], and explain briefly in rejection_reason. Otherwise set is_fuel_log=true and extract date, meter readings if shown, and every individual vehicle entry in ${unitLabel}.${fleetPrompt}\nReturn JSON only.`,
           },
         ],
         response_format: {
@@ -369,7 +377,7 @@ async function scanWithGroqVision(
             content: [
               {
                 type: 'text',
-                text: `Extract every handwritten vehicle/machine entry and fuel quantity in ${unitLabel} from this notebook image. Return ONLY valid JSON: {"date":"YYYY-MM-DD"|null,"entries":[{"vehicle_number":"EX 301","vehicle_type":null,"liters":60|null,"confidence":0.95,"needs_review":false,"note":""}]}. Never invent unclear numbers.`,
+                text: `Verify first if this is a fuel log/notebook/vehicle diesel sheet/meter reading. If not, return {"is_fuel_log":false,"rejection_reason":"Not a fuel log photo","entries":[]}. Otherwise extract every handwritten vehicle/machine entry and fuel quantity in ${unitLabel}: {"is_fuel_log":true,"date":"YYYY-MM-DD"|null,"entries":[{"vehicle_number":"EX 301","vehicle_type":null,"liters":60|null,"confidence":0.95,"needs_review":false,"note":""}]}. Never invent unclear numbers.`,
               },
               {
                 type: 'image_url',
@@ -711,42 +719,64 @@ app.post('/api/scan-notebook', express.json({ limit: '12mb' }), async (req, res)
     const groqKey = process.env.GROQ_API_KEY?.trim();
     const shouldCheckGroq = Boolean(groqConnected && groqKey && req.body?.enableGroqVerify !== false);
 
-    // Run primary fast extraction and optional secondary vision check in parallel so total wait stays minimal.
-    const secondaryTask = (async (): Promise<{
-      payload: RawVisionPayload | null;
-      model: string | null;
-      error?: string;
-    }> => {
-      if (!shouldCheckGroq || !groqKey) {
-        return { payload: null, model: null };
-      }
+    // 1. Run fast primary check first so irrelevant/random photos stop immediately without calling Groq.
+    const geminiResult = await scanWithGeminiVision(
+      mimeType,
+      base64Data,
+      unitLabel,
+      fleetHint
+    );
+
+    const hasGeminiEntries =
+      Array.isArray(geminiResult.payload.entries) &&
+      geminiResult.payload.entries.length > 0;
+    const hasGeminiMeters =
+      (typeof geminiResult.payload.prev_meter === 'number' &&
+        Number.isFinite(geminiResult.payload.prev_meter)) ||
+      (typeof geminiResult.payload.today_meter === 'number' &&
+        Number.isFinite(geminiResult.payload.today_meter));
+
+    if (
+      geminiResult.payload.is_fuel_log === false ||
+      (!hasGeminiEntries && !hasGeminiMeters)
+    ) {
+      const rejected = reconcileScanResults({
+        gemini: {
+          ...geminiResult.payload,
+          is_fuel_log: false,
+        },
+        groq: null,
+        fleet,
+        geminiModel: 'nahid-ai',
+        groqModel: null,
+      });
+      res.json(rejected);
+      return;
+    }
+
+    // 2. Only when verified as a valid fuel log photo, run optional secondary cross-check.
+    let groqPayload: RawVisionPayload | null = null;
+    let groqVisionModel: string | null = null;
+    let groqError: string | undefined;
+
+    if (shouldCheckGroq && groqKey) {
       try {
         const catalog = await resolveGroqModelCatalog(groqKey);
         const visionModel = selectGroqVisionModel(catalog.rawIds);
-        if (!visionModel) {
-          return { payload: null, model: null };
+        if (visionModel) {
+          groqVisionModel = visionModel;
+          groqPayload = await scanWithGroqVision(
+            groqKey,
+            visionModel,
+            mimeType,
+            base64Data,
+            unitLabel
+          );
         }
-        const payload = await scanWithGroqVision(
-          groqKey,
-          visionModel,
-          mimeType,
-          base64Data,
-          unitLabel
-        );
-        return { payload, model: visionModel };
       } catch {
-        return { payload: null, model: null, error: 'Secondary visual check was skipped.' };
+        groqError = 'Secondary visual check was skipped.';
       }
-    })();
-
-    const [geminiResult, secondaryResult] = await Promise.all([
-      scanWithGeminiVision(mimeType, base64Data, unitLabel, fleetHint),
-      secondaryTask,
-    ]);
-
-    const groqPayload = secondaryResult.payload;
-    const groqVisionModel = secondaryResult.model;
-    const groqError = secondaryResult.error;
+    }
 
     // 3. Deterministic JavaScript reconciliation and exact sum calculation
     const reconciled = reconcileScanResults({

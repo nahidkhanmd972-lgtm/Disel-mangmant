@@ -15,6 +15,8 @@ export interface RawVisionEntry {
 }
 
 export interface RawVisionPayload {
+  is_fuel_log?: unknown;
+  rejection_reason?: unknown;
   date?: unknown;
   prev_meter?: unknown;
   today_meter?: unknown;
@@ -170,7 +172,43 @@ export function reconcileScanResults(params: {
   }
 
   const primaryEntries = normalizeRawEntries(params.gemini.entries);
-  const secondaryEntries = params.groq ? normalizeRawEntries(params.groq.entries) : null;
+  const geminiPrevMeter = parseNullableNumber(params.gemini.prev_meter);
+  const geminiTodayMeter = parseNullableNumber(params.gemini.today_meter);
+  const explicitRejection = params.gemini.is_fuel_log === false;
+  const secondaryEntries =
+    !explicitRejection && params.groq ? normalizeRawEntries(params.groq.entries) : null;
+
+  const hasAnyFuelData =
+    primaryEntries.length > 0 ||
+    geminiPrevMeter !== null ||
+    geminiTodayMeter !== null ||
+    (secondaryEntries !== null && secondaryEntries.length > 0);
+
+  if (explicitRejection || !hasAnyFuelData) {
+    const rawReason =
+      typeof params.gemini.rejection_reason === 'string'
+        ? params.gemini.rejection_reason.trim().slice(0, 220)
+        : '';
+    return {
+      is_fuel_log: false,
+      rejection_reason:
+        rawReason ||
+        'This photo does not appear to be a fuel log notebook, vehicle diesel list, or pump meter reading. Please upload a clear photo of your fuel record.',
+      date: null,
+      entries: [],
+      total_liters: 0,
+      uncertain_count: 0,
+      prev_meter: null,
+      today_meter: null,
+      gemini_model: params.geminiModel,
+      groq_verification: {
+        used: false,
+        status: 'skipped',
+        model: null,
+        reason: 'Stopped because photo is not a valid fuel log.',
+      },
+    };
+  }
 
   const usedGroqIndices = new Set<number>();
   let mismatches = 0;
@@ -282,6 +320,7 @@ export function reconcileScanResults(params: {
       };
 
   return {
+    is_fuel_log: true,
     date,
     entries: merged,
     total_liters,

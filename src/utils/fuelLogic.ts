@@ -2,11 +2,16 @@ import type {
   DB,
   DayRec,
   FleetVehicle,
+  FuelAlert,
   FuelRow,
+  FuelTank,
   FuelUnit,
   Refill,
   TankDaySummary,
 } from '../types/fuel';
+
+export const DEFAULT_TANK_ID = 'tank-1';
+export const METER_ROLLOVER_MODULO = 1000000;
 
 export const DB_STORAGE_KEY = 'nahid_fuel_single_v3';
 export const SESSION_STORAGE_KEY = 'nahid_fuel_sess_v3';
@@ -30,10 +35,10 @@ export const INITIAL_DB: DB = {
   ],
   company: 'Nahid Fleet Operations',
   unit: 'Liters',
-  meterTotal: 16367.6,
-  tankBalance: 20000,
-  tankCapacity: 40000,
-  openingTankSeed: 20000,
+  meterTotal: 0,
+  tankBalance: 0,
+  tankCapacity: 0,
+  openingTankSeed: 0,
   aiPrimary: 'auto',
   apkUrl: '',
   fleet: [
@@ -55,8 +60,56 @@ export function unitAbbr(unit: FuelUnit): string {
   return unit === 'Gallons' ? 'gal' : 'L';
 }
 
-export function computeDispensed(todayMeter: number, startMeter: number): number {
+export function computeDispensed(
+  todayMeter: number,
+  startMeter: number,
+  rollover = false
+): number {
+  if (rollover && todayMeter < startMeter && startMeter < METER_ROLLOVER_MODULO && todayMeter >= 0) {
+    return round2(METER_ROLLOVER_MODULO - startMeter + todayMeter);
+  }
   return round2(todayMeter - startMeter);
+}
+
+export function formatSixDigitMeter(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return '000000';
+  const rounded = round2(value);
+  const intPart = Math.floor(rounded);
+  const fracPart = rounded - intPart;
+  const paddedInt = String(intPart).padStart(6, '0');
+  if (fracPart > 0.0001) {
+    const dec = rounded.toFixed(2).split('.')[1].replace(/0+$/, '');
+    return `${paddedInt}.${dec}`;
+  }
+  return paddedInt;
+}
+
+export function normalizeTankId(tankId?: string): string {
+  const cleaned = (tankId ?? '').trim();
+  return cleaned || DEFAULT_TANK_ID;
+}
+
+export function getRecordDocId(tankId: string | undefined, date: string): string {
+  const norm = normalizeTankId(tankId);
+  return norm === DEFAULT_TANK_ID ? date : `${norm}_${date}`;
+}
+
+export function makeTankSlug(name: string, existingIds: readonly string[]): string {
+  const existing = new Set(existingIds);
+  let num = existing.size + 1;
+  let candidate = `tank-${num}`;
+  while (existing.has(candidate)) {
+    num += 1;
+    candidate = `tank-${num}`;
+  }
+  const baseSlug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 18);
+  if (!baseSlug) return candidate;
+  const named = `tank-${num}-${baseSlug}`;
+  return named.length <= 28 && !existing.has(named) ? named : candidate;
 }
 
 export function computeClosingTank(
@@ -118,10 +171,25 @@ export function buildDaySummary(
   return `${Math.abs(diff)} ${abbr} difference — ${direction} (Meter ${dispensed} ${abbr} vs Vehicles ${vehSum} ${abbr}).${dupNote}`;
 }
 
-export function getDayRefillTotal(refills: readonly Refill[], date: string): number {
+export function getDayRefillTotal(
+  refills: readonly Refill[],
+  date: string,
+  includePending = false
+): number {
   return round2(
     refills
-      .filter((r) => r.date === date)
+      .filter((r) => r.date === date && (includePending || r.verified !== false))
+      .reduce((sum, r) => sum + (Number(r.qty) || 0), 0)
+  );
+}
+
+export function getDayPendingRefillTotal(
+  refills: readonly Refill[],
+  date: string
+): number {
+  return round2(
+    refills
+      .filter((r) => r.date === date && r.verified === false)
       .reduce((sum, r) => sum + (Number(r.qty) || 0), 0)
   );
 }
@@ -141,6 +209,7 @@ export function validateDaySubmission(params: {
   todayMeterRaw: string;
   autoPrev: number;
   resetNew: number | null;
+  rollover?: boolean;
   rows: readonly FuelRow[];
   isLocked: boolean;
   isBoss: boolean;
@@ -149,17 +218,24 @@ export function validateDaySubmission(params: {
     return { ok: false, error: 'This date is locked by the Company Boss.' };
   }
   if (params.todayMeterRaw.trim() === '') {
-    return { ok: false, error: 'Enter today’s cumulative PIUSI meter reading.' };
+    return { ok: false, error: 'Enter today’s 6-digit pump meter reading.' };
   }
   const tm = Number(params.todayMeterRaw);
   if (!Number.isFinite(tm) || tm < 0) {
     return { ok: false, error: 'Enter a valid non-negative meter reading.' };
   }
   const startMeter = params.resetNew ?? params.autoPrev;
-  if (params.resetNew === null && tm < params.autoPrev) {
+  if (params.rollover && params.resetNew === null && tm < startMeter) {
+    if (startMeter >= METER_ROLLOVER_MODULO || tm >= METER_ROLLOVER_MODULO) {
+      return {
+        ok: false,
+        error: '6-digit rollover requires both previous and today readings below 1,000,000.',
+      };
+    }
+  } else if (params.resetNew === null && tm < params.autoPrev) {
     return {
       ok: false,
-      error: `Today's reading (${tm}) cannot be lower than previous TOTAL (${params.autoPrev}). Use Meter Reset if the meter was zeroed.`,
+      error: `Today's reading (${tm}) cannot be lower than previous TOTAL (${params.autoPrev}). Turn on Rollover if the 6-digit meter passed 999999, or use Meter Reset.`,
     };
   }
   if (params.resetNew !== null && tm < params.resetNew) {
@@ -288,6 +364,37 @@ export function normalizeImportedDB(raw: unknown): DB | null {
       Number.isFinite(candidate.openingTankSeed)
         ? candidate.openingTankSeed
         : undefined,
+    tanks: Array.isArray(candidate.tanks)
+      ? candidate.tanks
+          .filter((t): t is FuelTank => Boolean(t && typeof t === 'object' && typeof t.id === 'string' && typeof t.name === 'string'))
+          .slice(0, 20)
+          .map((t) => ({
+            id: normalizeTankId(t.id),
+            name: t.name.trim().slice(0, 60) || 'Tank',
+            capacity:
+              typeof t.capacity === 'number' && Number.isFinite(t.capacity) && t.capacity >= 0
+                ? t.capacity
+                : 0,
+            openingTankSeed:
+              typeof t.openingTankSeed === 'number' && Number.isFinite(t.openingTankSeed)
+                ? round2(t.openingTankSeed)
+                : 0,
+            meterTotal:
+              typeof t.meterTotal === 'number' && Number.isFinite(t.meterTotal) && t.meterTotal >= 0
+                ? round2(t.meterTotal)
+                : 0,
+            tankBalance:
+              typeof t.tankBalance === 'number' && Number.isFinite(t.tankBalance)
+                ? round2(t.tankBalance)
+                : 0,
+            note: typeof t.note === 'string' ? t.note.trim().slice(0, 140) : undefined,
+            active: t.active !== false,
+          }))
+      : undefined,
+    activeTankId:
+      typeof candidate.activeTankId === 'string' && candidate.activeTankId.trim()
+        ? candidate.activeTankId.trim()
+        : DEFAULT_TANK_ID,
     aiPrimary:
       candidate.aiPrimary === 'gemini' ||
       candidate.aiPrimary === 'groq' ||
@@ -311,6 +418,54 @@ export function getEffectiveTankCapacity(db: Pick<DB, 'tankCapacity' | 'tankBala
   return Math.max(20000, Math.ceil(Math.max(0, db.tankBalance) / 5000) * 5000);
 }
 
+export function computePercentOfCapacity(amount: number, capacity: number): number {
+  if (!Number.isFinite(amount) || !Number.isFinite(capacity) || capacity <= 0) return 0;
+  return Math.round(((amount / capacity) * 100 + Number.EPSILON) * 10) / 10;
+}
+
+export function ensureDbTanks(
+  db: Pick<DB, 'tanks' | 'tankCapacity' | 'tankBalance' | 'openingTankSeed' | 'meterTotal' | 'records' | 'refills'>
+): FuelTank[] {
+  if (Array.isArray(db.tanks) && db.tanks.length > 0) {
+    return db.tanks;
+  }
+  const seed = resolveOpeningTankSeed(db);
+  const cap =
+    typeof db.tankCapacity === 'number' && Number.isFinite(db.tankCapacity) && db.tankCapacity >= 0
+      ? db.tankCapacity
+      : 0;
+  return [
+    {
+      id: DEFAULT_TANK_ID,
+      name: 'Tank 1 (Main)',
+      capacity: cap,
+      openingTankSeed: seed,
+      meterTotal: round2(Number(db.meterTotal) || 0),
+      tankBalance: round2(Number(db.tankBalance) || seed),
+      active: true,
+    },
+  ];
+}
+
+export function getTankRecords(records: readonly DayRec[], tankId: string): DayRec[] {
+  const norm = normalizeTankId(tankId);
+  return records.filter((r) => normalizeTankId(r.tankId) === norm);
+}
+
+export function getTankRefills(refills: readonly Refill[], tankId: string): Refill[] {
+  const norm = normalizeTankId(tankId);
+  return refills.filter((r) => normalizeTankId(r.tankId) === norm);
+}
+
+export function getActiveTank(
+  db: Pick<DB, 'tanks' | 'activeTankId' | 'tankCapacity' | 'tankBalance' | 'openingTankSeed' | 'meterTotal' | 'records' | 'refills'>,
+  overrideTankId?: string
+): FuelTank {
+  const tanks = ensureDbTanks(db);
+  const targetId = overrideTankId || db.activeTankId || DEFAULT_TANK_ID;
+  return tanks.find((t) => t.id === targetId) ?? tanks[0];
+}
+
 /**
  * Derive the initial opening seed balance for databases saved before
  * `openingTankSeed` was tracked, preserving existing stored balances.
@@ -319,54 +474,63 @@ export function resolveOpeningTankSeed(db: Pick<DB, 'openingTankSeed' | 'tankBal
   if (typeof db.openingTankSeed === 'number' && Number.isFinite(db.openingTankSeed)) {
     return round2(db.openingTankSeed);
   }
-  const totalRefills = db.refills.reduce((sum, r) => sum + (Number(r.qty) || 0), 0);
+  const totalRefills = db.refills
+    .filter((r) => r.verified !== false)
+    .reduce((sum, r) => sum + (Number(r.qty) || 0), 0);
   const totalDispensed = db.records.reduce((sum, r) => sum + (Number(r.dispensed) || 0), 0);
   return round2(db.tankBalance - totalRefills + totalDispensed);
 }
 
-/**
- * Build chronological daily opening/refill/available/dispensed/closing balances.
- * Each day's opening balance automatically carries forward from the previous
- * day's closing balance.
- */
-export function buildTankTimeline(
-  db: Pick<DB, 'openingTankSeed' | 'tankBalance' | 'records' | 'refills'>,
+function buildTimelineCore(
+  seed: number,
+  records: readonly DayRec[],
+  refills: readonly Refill[],
   extraDates: readonly string[] = []
 ): Map<string, TankDaySummary> {
   const dateSet = new Set<string>();
-  for (const rec of db.records) if (rec.date) dateSet.add(rec.date);
-  for (const rf of db.refills) if (rf.date) dateSet.add(rf.date);
+  for (const rec of records) if (rec.date) dateSet.add(rec.date);
+  for (const rf of refills) if (rf.date) dateSet.add(rf.date);
   for (const d of extraDates) if (d) dateSet.add(d);
 
   const sortedDates = Array.from(dateSet).sort((a, b) => a.localeCompare(b));
   const refillByDate = new Map<string, number>();
-  for (const rf of db.refills) {
-    refillByDate.set(rf.date, round2((refillByDate.get(rf.date) ?? 0) + (Number(rf.qty) || 0)));
+  const pendingByDate = new Map<string, number>();
+  for (const rf of refills) {
+    if (rf.verified === false) {
+      pendingByDate.set(rf.date, round2((pendingByDate.get(rf.date) ?? 0) + (Number(rf.qty) || 0)));
+    } else {
+      refillByDate.set(rf.date, round2((refillByDate.get(rf.date) ?? 0) + (Number(rf.qty) || 0)));
+    }
   }
 
   const dispensedByDate = new Map<string, number>();
-  for (const rec of db.records) {
+  for (const rec of records) {
     dispensedByDate.set(rec.date, round2(Number(rec.dispensed) || 0));
   }
 
-  let running = resolveOpeningTankSeed(db);
+  let running = round2(seed);
   const timeline = new Map<string, TankDaySummary>();
 
   for (const date of sortedDates) {
     const openingBalance = round2(running);
     const newRefill = round2(refillByDate.get(date) ?? 0);
+    const pendingRefill = round2(pendingByDate.get(date) ?? 0);
     const totalAvailable = round2(openingBalance + newRefill);
     const dispensedToday = round2(dispensedByDate.get(date) ?? 0);
     const closingBalance = round2(totalAvailable - dispensedToday);
 
-    timeline.set(date, {
+    const entry: TankDaySummary = {
       date,
       openingBalance,
       newRefill,
       totalAvailable,
       dispensedToday,
       closingBalance,
-    });
+    };
+    if (pendingRefill > 0) {
+      entry.pendingRefill = pendingRefill;
+    }
+    timeline.set(date, entry);
 
     running = closingBalance;
   }
@@ -374,14 +538,41 @@ export function buildTankTimeline(
   return timeline;
 }
 
+/**
+ * Build chronological daily opening/refill/available/dispensed/closing balances.
+ * Each day's opening balance automatically carries forward from the previous
+ * day's closing balance. Only verified refills count toward live balances.
+ */
+export function buildTankTimeline(
+  db: Pick<DB, 'openingTankSeed' | 'tankBalance' | 'records' | 'refills' | 'tanks' | 'tankCapacity' | 'meterTotal'>,
+  extraDates: readonly string[] = [],
+  tankId?: string
+): Map<string, TankDaySummary> {
+  if (tankId) {
+    const tanks = ensureDbTanks(db);
+    const tank = tanks.find((t) => t.id === tankId);
+    const seed = tank ? tank.openingTankSeed : 0;
+    return buildTimelineCore(
+      seed,
+      getTankRecords(db.records, tankId),
+      getTankRefills(db.refills, tankId),
+      extraDates
+    );
+  }
+  return buildTimelineCore(resolveOpeningTankSeed(db), db.records, db.refills, extraDates);
+}
+
 export function getTankDaySummary(
-  db: Pick<DB, 'openingTankSeed' | 'tankBalance' | 'records' | 'refills'>,
-  targetDate: string
+  db: Pick<DB, 'openingTankSeed' | 'tankBalance' | 'records' | 'refills' | 'tanks' | 'tankCapacity' | 'meterTotal'>,
+  targetDate: string,
+  tankId?: string
 ): TankDaySummary {
-  const timeline = buildTankTimeline(db, [targetDate]);
+  const timeline = buildTankTimeline(db, [targetDate], tankId);
   const hit = timeline.get(targetDate);
   if (hit) return hit;
-  const seed = resolveOpeningTankSeed(db);
+  const seed = tankId
+    ? (ensureDbTanks(db).find((t) => t.id === tankId)?.openingTankSeed ?? 0)
+    : resolveOpeningTankSeed(db);
   return {
     date: targetDate,
     openingBalance: seed,
@@ -393,38 +584,405 @@ export function getTankDaySummary(
 }
 
 /**
- * Recompute all daily record tank fields and latest tankBalance from the
- * chronological refill + dispensed timeline.
+ * Recompute all per-tank daily record tank fields, tank balances, and combined
+ * workspace totals from each tank's chronological verified refill + dispensed timeline.
  */
 export function recalculateTankState(db: DB): DB {
-  const seed = resolveOpeningTankSeed(db);
-  const timeline = buildTankTimeline({ ...db, openingTankSeed: seed });
+  const baseTanks = ensureDbTanks(db);
+  const timelinesByTank = new Map<string, Map<string, TankDaySummary>>();
+
+  const updatedTanks: FuelTank[] = baseTanks.map((tank) => {
+    const tRecords = getTankRecords(db.records, tank.id);
+    const tRefills = getTankRefills(db.refills, tank.id);
+    const seed = round2(Number(tank.openingTankSeed) || 0);
+    const timeline = buildTimelineCore(seed, tRecords, tRefills);
+    timelinesByTank.set(tank.id, timeline);
+
+    const sortedDates = Array.from(timeline.keys()).sort((a, b) => a.localeCompare(b));
+    const latestDate = sortedDates[sortedDates.length - 1];
+    const latestBalance = latestDate
+      ? (timeline.get(latestDate)?.closingBalance ?? seed)
+      : seed;
+
+    const latestRec = [...tRecords].sort((a, b) => b.date.localeCompare(a.date))[0];
+    const nextMeter = latestRec
+      ? round2(Number(latestRec.todayMeter) || 0)
+      : round2(Number(tank.meterTotal) || 0);
+
+    return {
+      ...tank,
+      openingTankSeed: seed,
+      tankBalance: round2(latestBalance),
+      meterTotal: nextMeter,
+    };
+  });
+
+  const primaryTank = updatedTanks[0];
+  const validTankIds = new Set(updatedTanks.map((t) => t.id));
 
   const updatedRecords = db.records
     .map((rec) => {
-      const day = timeline.get(rec.date);
-      if (!day) return rec;
+      const tid = normalizeTankId(rec.tankId);
+      const effectiveTid = validTankIds.has(tid) ? tid : primaryTank.id;
+      const day = timelinesByTank.get(effectiveTid)?.get(rec.date);
+      if (!day) return { ...rec, tankId: effectiveTid };
       return {
         ...rec,
+        tankId: effectiveTid,
         openTank: day.openingBalance,
         refill: day.newRefill,
         closeTank: day.closingBalance,
       };
     })
-    .sort((a, b) => b.date.localeCompare(a.date));
+    .sort((a, b) => {
+      const cmp = b.date.localeCompare(a.date);
+      if (cmp !== 0) return cmp;
+      return normalizeTankId(a.tankId).localeCompare(normalizeTankId(b.tankId));
+    });
 
-  const sortedDates = Array.from(timeline.keys()).sort((a, b) => a.localeCompare(b));
-  const latestDate = sortedDates[sortedDates.length - 1];
-  const latestBalance = latestDate
-    ? (timeline.get(latestDate)?.closingBalance ?? seed)
-    : seed;
+  const totalBalance = round2(
+    updatedTanks.reduce((sum, t) => sum + (Number(t.tankBalance) || 0), 0)
+  );
+  const totalCapacity = round2(
+    updatedTanks.reduce((sum, t) => sum + (Number(t.capacity) || 0), 0)
+  );
+
+  const activeTankId =
+    db.activeTankId && validTankIds.has(db.activeTankId)
+      ? db.activeTankId
+      : primaryTank.id;
 
   return {
     ...db,
-    openingTankSeed: seed,
+    tanks: updatedTanks,
+    activeTankId,
+    openingTankSeed: primaryTank.openingTankSeed,
+    tankBalance: totalBalance,
+    tankCapacity: totalCapacity,
+    meterTotal: primaryTank.meterTotal,
     records: updatedRecords,
-    tankBalance: round2(latestBalance),
   };
+}
+
+/**
+ * Deterministic instant alert engine for shortages, over-dispensing, low stock,
+ * tank capacity overflows, pending unverified refills, meter rollovers, and
+ * unusual vehicle usage spikes.
+ */
+export function detectFuelAlerts(
+  db: DB,
+  targetDate: string,
+  filterTankId?: string
+): FuelAlert[] {
+  const tanks = ensureDbTanks(db);
+  const scope = filterTankId
+    ? tanks.filter((t) => t.id === filterTankId)
+    : tanks;
+  const abbr = unitAbbr(db.unit);
+  const alerts: FuelAlert[] = [];
+
+  for (const tank of scope) {
+    const tRecords = getTankRecords(db.records, tank.id).sort((a, b) =>
+      b.date.localeCompare(a.date)
+    );
+    const tRefills = getTankRefills(db.refills, tank.id);
+    const summary = getTankDaySummary(db, targetDate, tank.id);
+    const dayRec = tRecords.find((r) => r.date === targetDate);
+    const status = getTankStatus(summary.closingBalance, tank.capacity);
+
+    // 1. Meter vs Vehicle discrepancy (shortage or over)
+    if (dayRec) {
+      if (dayRec.diff > 0.01) {
+        alerts.push({
+          id: `${tank.id}-${targetDate}-short`,
+          tankId: tank.id,
+          tankName: tank.name,
+          severity: 'critical',
+          code: 'shortage',
+          delta: dayRec.diff,
+          titleEn: `Short by ${dayRec.diff} ${abbr} (${tank.name})`,
+          titleBn: `${tank.name}: ${dayRec.diff} ${abbr} শর্ট আছে`,
+          detailEn: `Pump meter dispensed ${dayRec.dispensed} ${abbr}, but vehicle entries total ${dayRec.vehSum} ${abbr}. Check for a missing machine entry.`,
+          detailBn: `মিটারে বের হয়েছে ${dayRec.dispensed} ${abbr}, কিন্তু গাড়ির হিসাবে ${dayRec.vehSum} ${abbr}। কোনো গাড়ির এন্ট্রি বাদ পড়েছে কিনা দেখুন।`,
+        });
+      } else if (dayRec.diff < -0.01) {
+        const absDiff = round2(Math.abs(dayRec.diff));
+        alerts.push({
+          id: `${tank.id}-${targetDate}-over`,
+          tankId: tank.id,
+          tankName: tank.name,
+          severity: 'warning',
+          code: 'over',
+          delta: dayRec.diff,
+          titleEn: `Over by ${absDiff} ${abbr} (${tank.name})`,
+          titleBn: `${tank.name}: ${absDiff} ${abbr} বেশি (ওভার) লেখা হয়েছে`,
+          detailEn: `Vehicle entries total ${dayRec.vehSum} ${abbr}, exceeding meter dispensed ${dayRec.dispensed} ${abbr}. Check for duplicate entries or meter typo.`,
+          detailBn: `গাড়ির মোট হিসাব ${dayRec.vehSum} ${abbr}, যা মিটারের ${dayRec.dispensed} ${abbr}-এর চেয়ে বেশি। ডাবল এন্ট্রি বা লেখার ভুল চেক করুন।`,
+        });
+      }
+
+      if (dayRec.meterRollover) {
+        alerts.push({
+          id: `${tank.id}-${targetDate}-rollover`,
+          tankId: tank.id,
+          tankName: tank.name,
+          severity: 'info',
+          code: 'meter_rollover',
+          titleEn: `6-Digit Meter Rollover (${tank.name})`,
+          titleBn: `${tank.name}: ৬-ডিজিট মিটার রোলওভার হয়েছে`,
+          detailEn: `Reading passed 999999 from ${formatSixDigitMeter(dayRec.prevMeter)} to ${formatSixDigitMeter(dayRec.todayMeter)} (${dayRec.dispensed} ${abbr}).`,
+          detailBn: `মিটার ৯৯৯৯৯৯ পার করে ${formatSixDigitMeter(dayRec.prevMeter)} থেকে ${formatSixDigitMeter(dayRec.todayMeter)} হয়েছে (${dayRec.dispensed} ${abbr})।`,
+        });
+      }
+
+      // 2. Unusual vehicle usage spike vs previous days
+      const pastRecords = tRecords.filter((r) => r.date < targetDate).slice(0, 7);
+      if (pastRecords.length >= 2) {
+        for (const entry of dayRec.entries) {
+          const qty = Number(entry.liters) || 0;
+          if (qty < 60) continue;
+          const key = entry.vehicle.trim().toUpperCase();
+          if (!key) continue;
+          const samples: number[] = [];
+          for (const pr of pastRecords) {
+            const hit = pr.entries.find((e) => e.vehicle.trim().toUpperCase() === key);
+            if (hit && hit.liters > 0) samples.push(hit.liters);
+          }
+          if (samples.length >= 2) {
+            const avg = samples.reduce((a, b) => a + b, 0) / samples.length;
+            if (avg > 0 && qty >= avg * 1.6) {
+              const roundedAvg = round2(avg);
+              alerts.push({
+                id: `${tank.id}-${targetDate}-spike-${key}`,
+                tankId: tank.id,
+                tankName: tank.name,
+                severity: 'warning',
+                code: 'usage_spike',
+                delta: round2(qty - roundedAvg),
+                titleEn: `High usage: ${key} (${qty} ${abbr})`,
+                titleBn: `অস্বাভাবিক খরচ: ${key} (${qty} ${abbr})`,
+                detailEn: `${key} used ${qty} ${abbr} today vs usual average ${roundedAvg} ${abbr} in ${tank.name}.`,
+                detailBn: `${tank.name}-এ ${key} আজ ${qty} ${abbr} নিয়েছে (গড়ে সাধারণত ${roundedAvg} ${abbr})।`,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Pending unverified refills
+    const pendingCount = tRefills.filter((r) => r.verified === false).length;
+    if (pendingCount > 0) {
+      const pendingQty = round2(
+        tRefills
+          .filter((r) => r.verified === false)
+          .reduce((sum, r) => sum + (Number(r.qty) || 0), 0)
+      );
+      alerts.push({
+        id: `${tank.id}-pending-refills`,
+        tankId: tank.id,
+        tankName: tank.name,
+        severity: 'warning',
+        code: 'pending_refill',
+        delta: pendingQty,
+        titleEn: `${pendingCount} pending refill${pendingCount > 1 ? 's' : ''} (${pendingQty.toLocaleString()} ${abbr})`,
+        titleBn: `${tank.name}: ${pendingCount}টি রিফিল ভেরিফাই বাকি (${pendingQty.toLocaleString()} ${abbr})`,
+        detailEn: `Verify delivery slips in ${tank.name} so these liters add into the live closing balance.`,
+        detailBn: `${tank.name}-এর স্লিপ মিলিয়ে Verify চাপলে এই তেল মোট ব্যালেন্সে যোগ হবে।`,
+      });
+    }
+
+    // 4. Over-capacity check (only when user has configured tank capacity)
+    if (tank.capacity > 0 && summary.closingBalance > tank.capacity) {
+      const overBy = round2(summary.closingBalance - tank.capacity);
+      alerts.push({
+        id: `${tank.id}-${targetDate}-overcap`,
+        tankId: tank.id,
+        tankName: tank.name,
+        severity: 'critical',
+        code: 'over_capacity',
+        delta: overBy,
+        titleEn: `Over capacity by ${overBy.toLocaleString()} ${abbr} (${tank.name})`,
+        titleBn: `${tank.name}: ক্যাপাসিটির চেয়ে ${overBy.toLocaleString()} ${abbr} বেশি`,
+        detailEn: `Balance ${summary.closingBalance.toLocaleString()} ${abbr} exceeds ${tank.name} capacity of ${tank.capacity.toLocaleString()} ${abbr}.`,
+        detailBn: `ব্যালেন্স ${summary.closingBalance.toLocaleString()} ${abbr}, যা ক্যাপাসিটি ${tank.capacity.toLocaleString()} ${abbr}-এর বেশি।`,
+      });
+    }
+
+    // 5. Low or critical tank stock (only when user has configured tank capacity)
+    if (tank.capacity > 0 && status.level === 'critical') {
+      alerts.push({
+        id: `${tank.id}-${targetDate}-critical-stock`,
+        tankId: tank.id,
+        tankName: tank.name,
+        severity: 'critical',
+        code: 'low_stock',
+        titleEn: `Critical stock in ${tank.name} (${status.percent}%)`,
+        titleBn: `${tank.name}-এ তেল প্রায় শেষ (${status.percent}%)`,
+        detailEn: `Only ${summary.closingBalance.toLocaleString()} ${abbr} remaining of ${tank.capacity.toLocaleString()} ${abbr}. Schedule refill immediately.`,
+        detailBn: `মাত্র ${summary.closingBalance.toLocaleString()} ${abbr} বাকি আছে (মোট ক্যাপাসিটি ${tank.capacity.toLocaleString()} ${abbr})। দ্রুত রিফিল করুন।`,
+      });
+    } else if (tank.capacity > 0 && status.level === 'low') {
+      alerts.push({
+        id: `${tank.id}-${targetDate}-low-stock`,
+        tankId: tank.id,
+        tankName: tank.name,
+        severity: 'warning',
+        code: 'low_stock',
+        titleEn: `Low stock in ${tank.name} (${status.percent}%)`,
+        titleBn: `${tank.name}-এ তেল কম আছে (${status.percent}%)`,
+        detailEn: `${summary.closingBalance.toLocaleString()} ${abbr} remaining of ${tank.capacity.toLocaleString()} ${abbr}. Plan refill soon.`,
+        detailBn: `${summary.closingBalance.toLocaleString()} ${abbr} বাকি আছে (ক্যাপাসিটি ${tank.capacity.toLocaleString()} ${abbr})। রিফিলের পরিকল্পনা করুন।`,
+      });
+    }
+  }
+
+  const rank = { critical: 0, warning: 1, info: 2 };
+  return alerts.sort((a, b) => rank[a.severity] - rank[b.severity]);
+}
+
+/**
+ * Format WhatsApp/office-ready daily evening diesel report in English or Bangla.
+ * Supports single-tank or all-tanks combined summary matching the operator's
+ * required office format (Previous Meter, Today's Meter, Dispensed, Closing Balance).
+ */
+export function formatOfficeReportText(params: {
+  company: string;
+  date: string;
+  lang: 'en' | 'bn';
+  db: DB;
+  tankId?: string | 'all';
+  includeVehicles?: boolean;
+}): string {
+  const { company, date, lang, db, includeVehicles = false } = params;
+  const abbr = unitAbbr(db.unit);
+  const tanks = ensureDbTanks(db);
+  const targetTanks =
+    !params.tankId || params.tankId === 'all'
+      ? tanks
+      : tanks.filter((t) => t.id === params.tankId);
+  const displayDate = formatDisplayDate(date);
+  const isBn = lang === 'bn';
+
+  const lines: string[] = [];
+  if (isBn) {
+    lines.push(`*${company} — দৈনিক ডিজেল রিপোর্ট*`);
+    lines.push(`তারিখ: ${displayDate}`);
+  } else {
+    lines.push(`*${company} — Daily Diesel Office Report*`);
+    lines.push(`Date: ${displayDate}`);
+  }
+  lines.push('━━━━━━━━━━━━━━━━');
+
+  let sumRefill = 0;
+  let sumPending = 0;
+  let sumDispensed = 0;
+  let sumClosing = 0;
+
+  for (const tank of targetTanks) {
+    const tRecords = getTankRecords(db.records, tank.id);
+    const rec = tRecords.find((r) => r.date === date);
+    const summary = getTankDaySummary(db, date, tank.id);
+    const prevMeter = rec
+      ? rec.prevMeter
+      : [...tRecords].sort((a, b) => b.date.localeCompare(a.date)).find((r) => r.date < date)?.todayMeter ??
+        tank.meterTotal;
+    const todayMeter = rec ? rec.todayMeter : prevMeter;
+    const pendingQty = summary.pendingRefill ?? 0;
+    const pct =
+      tank.capacity > 0
+        ? Math.round((Math.max(0, summary.closingBalance) / tank.capacity) * 100)
+        : 0;
+
+    sumRefill = round2(sumRefill + summary.newRefill);
+    sumPending = round2(sumPending + pendingQty);
+    sumDispensed = round2(sumDispensed + summary.dispensedToday);
+    sumClosing = round2(sumClosing + summary.closingBalance);
+
+    if (isBn) {
+      lines.push(`*[${tank.name}]*`);
+      lines.push(`গতকালের মিটার: ${formatSixDigitMeter(prevMeter)}`);
+      lines.push(`আজকের মিটার: ${formatSixDigitMeter(todayMeter)}`);
+      lines.push(`আজকের বের হওয়া তেল: *${summary.dispensedToday.toLocaleString()} ${abbr}*`);
+      if (summary.newRefill > 0) {
+        lines.push(`নতুন তেল জমা (Verified): +${summary.newRefill.toLocaleString()} ${abbr}`);
+      }
+      if (pendingQty > 0) {
+        lines.push(`পেন্ডিং রিফিল (Verify বাকি): ${pendingQty.toLocaleString()} ${abbr}`);
+      }
+      lines.push(`ট্যাংকি ব্যালেন্স: *${summary.closingBalance.toLocaleString()} ${abbr}* / ${tank.capacity.toLocaleString()} ${abbr} (${pct}%)`);
+      if (rec) {
+        const statusText =
+          Math.abs(rec.diff) < 0.01
+            ? 'সঠিক (Matched)'
+            : rec.diff > 0
+            ? `শর্ট ${rec.diff} ${abbr}`
+            : `ওভার ${Math.abs(rec.diff)} ${abbr}`;
+        lines.push(`হিসাবের অবস্থা: ${statusText} (${rec.fueledCount}টি গাড়ি)`);
+        if (includeVehicles && rec.entries.length > 0) {
+          lines.push('গাড়ির তালিকা:');
+          for (const e of rec.entries) {
+            if (!e.vehicle.trim() && !e.liters) continue;
+            lines.push(`• ${e.vehicle || '—'} — ${Number(e.liters).toLocaleString()} ${abbr}`);
+          }
+          lines.push(`গাড়ির মোট: ${rec.vehSum.toLocaleString()} ${abbr}`);
+        }
+      } else {
+        lines.push('হিসাবের অবস্থা: আজকের এন্ট্রি এখনো সেভ হয়নি');
+      }
+    } else {
+      lines.push(`*[${tank.name}]*`);
+      lines.push(`Previous Meter: ${formatSixDigitMeter(prevMeter)}`);
+      lines.push(`Today's Meter: ${formatSixDigitMeter(todayMeter)}`);
+      lines.push(`Total Dispensed: *${summary.dispensedToday.toLocaleString()} ${abbr}*`);
+      if (summary.newRefill > 0) {
+        lines.push(`Refill Added (Verified): +${summary.newRefill.toLocaleString()} ${abbr}`);
+      }
+      if (pendingQty > 0) {
+        lines.push(`Pending Refill (Unverified): ${pendingQty.toLocaleString()} ${abbr}`);
+      }
+      lines.push(`Closing Tank Balance: *${summary.closingBalance.toLocaleString()} ${abbr}* / ${tank.capacity.toLocaleString()} ${abbr} (${pct}%)`);
+      if (rec) {
+        const statusText =
+          Math.abs(rec.diff) < 0.01
+            ? 'Matched'
+            : rec.diff > 0
+            ? `Short ${rec.diff} ${abbr}`
+            : `Over ${Math.abs(rec.diff)} ${abbr}`;
+        lines.push(`Status: ${statusText} (${rec.fueledCount} vehicles)`);
+        if (includeVehicles && rec.entries.length > 0) {
+          lines.push('Vehicles:');
+          for (const e of rec.entries) {
+            if (!e.vehicle.trim() && !e.liters) continue;
+            lines.push(`• ${e.vehicle || '—'} — ${Number(e.liters).toLocaleString()} ${abbr}`);
+          }
+          lines.push(`Vehicle Total: ${rec.vehSum.toLocaleString()} ${abbr}`);
+        }
+      } else {
+        lines.push('Status: No entry saved yet for this date');
+      }
+    }
+    lines.push('');
+  }
+
+  if (targetTanks.length > 1) {
+    lines.push('━━━━━━━━━━━━━━━━');
+    if (isBn) {
+      lines.push(`*মোট (${targetTanks.length}টি ট্যাংকি একসাথে)*`);
+      lines.push(`মোট বের হওয়া তেল: *${sumDispensed.toLocaleString()} ${abbr}*`);
+      if (sumRefill > 0) lines.push(`মোট নতুন তেল জমা: +${sumRefill.toLocaleString()} ${abbr}`);
+      if (sumPending > 0) lines.push(`মোট পেন্ডিং রিফিল: ${sumPending.toLocaleString()} ${abbr}`);
+      lines.push(`মোট ট্যাংকি ব্যালেন্স: *${sumClosing.toLocaleString()} ${abbr}*`);
+    } else {
+      lines.push(`*Combined Total (${targetTanks.length} Tanks)*`);
+      lines.push(`Total Dispensed: *${sumDispensed.toLocaleString()} ${abbr}*`);
+      if (sumRefill > 0) lines.push(`Total Verified Refill: +${sumRefill.toLocaleString()} ${abbr}`);
+      if (sumPending > 0) lines.push(`Total Pending Refill: ${sumPending.toLocaleString()} ${abbr}`);
+      lines.push(`Total Closing Balance: *${sumClosing.toLocaleString()} ${abbr}*`);
+    }
+  }
+
+  return lines.join('\n').trim();
 }
 
 export type TankStatusLevel = 'normal' | 'low' | 'critical';
@@ -438,8 +996,15 @@ export function getTankStatus(
   subtitle: string;
   percent: number;
 } {
-  const safeCap = capacity > 0 ? capacity : 20000;
-  const rawPct = Math.round((Math.max(0, balance) / safeCap) * 100);
+  if (!Number.isFinite(capacity) || capacity <= 0) {
+    return {
+      level: 'normal',
+      label: 'Set Capacity',
+      subtitle: 'Enter your tank size to track %',
+      percent: 0,
+    };
+  }
+  const rawPct = Math.round((Math.max(0, balance) / capacity) * 100);
   const percent = Math.max(0, Math.min(100, rawPct));
 
   if (balance <= 0 || percent < 15) {

@@ -13,8 +13,14 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import type { DB, DayRec, FleetVehicle, FuelRow, Refill } from '../types/fuel';
-import { recalculateTankState } from '../utils/fuelLogic';
+import type { DB, DayRec, FleetVehicle, FuelRow, FuelTank, Refill } from '../types/fuel';
+import {
+  DEFAULT_TANK_ID,
+  ensureDbTanks,
+  getRecordDocId,
+  normalizeTankId,
+  recalculateTankState,
+} from '../utils/fuelLogic';
 import { firestoreDb, handleFirestoreError, OperationType } from './firebase';
 
 const MAX_STR = {
@@ -85,15 +91,38 @@ function sanitizeStringList(list: readonly string[] | undefined): string[] {
     .filter(Boolean);
 }
 
+function sanitizeTanks(tanks: readonly FuelTank[]): FuelTank[] {
+  return tanks
+    .slice(0, 20)
+    .map((t, idx) => {
+      const cleanId = sanitizeId(normalizeTankId(t.id)).slice(0, 40);
+      const base: FuelTank = {
+        id: cleanId || `tank-${idx + 1}`,
+        name: clampStr(t.name, 60) || `Tank ${idx + 1}`,
+        capacity: safeNum(t.capacity, 0, 0, 10000000),
+        openingTankSeed: safeNum(t.openingTankSeed, 0, 0),
+        meterTotal: safeNum(t.meterTotal, 0, 0),
+        tankBalance: safeNum(t.tankBalance, 0),
+        active: t.active !== false,
+      };
+      const note = clampStr(t.note, 140);
+      if (note) base.note = note;
+      return base;
+    });
+}
+
 function buildRecordPayload(uid: string, rec: DayRec) {
   const entries = sanitizeEntries(rec.entries);
-  return {
+  const tankId = sanitizeId(normalizeTankId(rec.tankId)).slice(0, 40);
+  const payload: Record<string, unknown> = {
     ownerId: uid,
     date: rec.date,
+    tankId,
     receiptId: clampStr(rec.receiptId, MAX_STR.receiptId) || `NF-${rec.date.replace(/-/g, '')}`,
     prevMeter: safeNum(rec.prevMeter, 0, 0),
     todayMeter: safeNum(rec.todayMeter, 0, 0),
     dispensed: safeNum(rec.dispensed, 0, 0),
+    meterRollover: Boolean(rec.meterRollover),
     entries,
     vehSum: safeNum(rec.vehSum, 0, 0),
     fueledCount: Math.min(250, Math.max(0, Math.round(safeNum(rec.fueledCount, 0, 0, 250)))),
@@ -106,26 +135,34 @@ function buildRecordPayload(uid: string, rec: DayRec) {
     summary: clampStr(rec.summary, MAX_STR.summary),
     locked: Boolean(rec.locked),
   };
+  return { docId: getRecordDocId(tankId, rec.date), payload };
 }
 
 function buildRefillPayload(uid: string, refill: Refill) {
   const id = sanitizeId(refill.id);
+  const tankId = sanitizeId(normalizeTankId(refill.tankId)).slice(0, 40);
   const payload: Record<string, unknown> = {
     ownerId: uid,
     id,
+    tankId,
     date: refill.date,
     qty: safeNum(refill.qty, 1, 0.01, 10000000),
     supplier: clampStr(refill.supplier, MAX_STR.supplier),
+    verified: refill.verified !== false,
   };
   const time = clampStr(refill.time, MAX_STR.time);
   const remarks = clampStr(refill.remarks, MAX_STR.remarks);
+  const verifiedAt = clampStr(refill.verifiedAt, 40);
   if (time) payload.time = time;
   if (remarks) payload.remarks = remarks;
+  if (verifiedAt) payload.verifiedAt = verifiedAt;
   return { id, payload };
 }
 
 function buildWorkspaceBase(fbUser: FirebaseUser, localDb: DB) {
   const fallbackName = fbUser.email?.split('@')[0] || 'User';
+  const tanks = sanitizeTanks(ensureDbTanks(localDb));
+  const activeTankId = sanitizeId(normalizeTankId(localDb.activeTankId || tanks[0]?.id || DEFAULT_TANK_ID)).slice(0, 40);
   const payload: Record<string, unknown> = {
     ownerId: fbUser.uid,
     displayName: clampStr(fbUser.displayName || fallbackName, MAX_STR.displayName) || 'User',
@@ -134,10 +171,15 @@ function buildWorkspaceBase(fbUser: FirebaseUser, localDb: DB) {
     unit: localDb.unit === 'Gallons' ? 'Gallons' : 'Liters',
     meterTotal: safeNum(localDb.meterTotal, 0, 0),
     tankBalance: safeNum(localDb.tankBalance, 0),
-    tankCapacity: safeNum(localDb.tankCapacity ?? 20000, 20000, 100, 10000000),
     openingTankSeed: safeNum(localDb.openingTankSeed ?? localDb.tankBalance ?? 0, 0),
     fleet: sanitizeFleet(localDb.fleet),
+    tanks,
+    activeTankId,
   };
+  const cap = safeNum(localDb.tankCapacity ?? 0, 0, 0, 10000000);
+  if (cap >= 100) {
+    payload.tankCapacity = cap;
+  }
   const photoURL = clampStr(fbUser.photoURL, MAX_STR.photoURL);
   if (photoURL) payload.photoURL = photoURL;
   return payload;
@@ -192,11 +234,13 @@ export async function loadUserCloudState(
       .map((d) => {
         const data = d.data();
         return {
-          date: String(data.date || d.id),
+          date: String(data.date || d.id.slice(-10)),
+          tankId: typeof data.tankId === 'string' ? normalizeTankId(data.tankId) : DEFAULT_TANK_ID,
           receiptId: String(data.receiptId || ''),
           prevMeter: safeNum(data.prevMeter, 0, 0),
           todayMeter: safeNum(data.todayMeter, 0, 0),
           dispensed: safeNum(data.dispensed, 0, 0),
+          meterRollover: Boolean(data.meterRollover),
           entries: Array.isArray(data.entries) ? (data.entries as FuelRow[]) : [],
           vehSum: safeNum(data.vehSum, 0, 0),
           fueledCount: safeNum(data.fueledCount, 0, 0),
@@ -227,11 +271,14 @@ export async function loadUserCloudState(
         const data = d.data();
         return {
           id: String(data.id || d.id),
+          tankId: typeof data.tankId === 'string' ? normalizeTankId(data.tankId) : DEFAULT_TANK_ID,
           date: String(data.date || ''),
           time: typeof data.time === 'string' ? data.time : undefined,
           qty: safeNum(data.qty, 0, 0),
           supplier: String(data.supplier || ''),
           remarks: typeof data.remarks === 'string' ? data.remarks : undefined,
+          verified: data.verified !== false,
+          verifiedAt: typeof data.verifiedAt === 'string' ? data.verifiedAt : undefined,
         } satisfies Refill;
       })
       .sort((a, b) => b.date.localeCompare(a.date));
@@ -239,17 +286,30 @@ export async function loadUserCloudState(
     handleFirestoreError(error, OperationType.LIST, refillsPath);
   }
 
+  const wsTanks =
+    Array.isArray(wsData.tanks) && wsData.tanks.length > 0
+      ? sanitizeTanks(wsData.tanks as FuelTank[])
+      : undefined;
+
   const merged = recalculateTankState({
     ...localFallbackDb,
     company: typeof wsData.company === 'string' ? wsData.company : localFallbackDb.company,
     unit: wsData.unit === 'Gallons' ? 'Gallons' : 'Liters',
     meterTotal: safeNum(wsData.meterTotal, localFallbackDb.meterTotal, 0),
     tankBalance: safeNum(wsData.tankBalance, localFallbackDb.tankBalance),
-    tankCapacity: safeNum(wsData.tankCapacity, localFallbackDb.tankCapacity ?? 20000, 100),
+    tankCapacity:
+      typeof wsData.tankCapacity === 'number' && Number.isFinite(wsData.tankCapacity) && wsData.tankCapacity >= 100
+        ? wsData.tankCapacity
+        : localFallbackDb.tankCapacity ?? 0,
     openingTankSeed: safeNum(
       wsData.openingTankSeed,
       localFallbackDb.openingTankSeed ?? 0
     ),
+    tanks: wsTanks ?? ensureDbTanks(localFallbackDb),
+    activeTankId:
+      typeof wsData.activeTankId === 'string' && wsData.activeTankId.trim()
+        ? wsData.activeTankId.trim()
+        : localFallbackDb.activeTankId ?? DEFAULT_TANK_ID,
     fleet: Array.isArray(wsData.fleet)
       ? sanitizeFleet(wsData.fleet as FleetVehicle[])
       : localFallbackDb.fleet,
@@ -279,9 +339,13 @@ export async function saveCloudWorkspaceSettings(
       unit: nextDb.unit === 'Gallons' ? 'Gallons' : 'Liters',
       meterTotal: safeNum(nextDb.meterTotal, 0, 0),
       tankBalance: safeNum(nextDb.tankBalance, 0),
-      tankCapacity: safeNum(nextDb.tankCapacity ?? 20000, 20000, 100, 10000000),
+      ...(typeof nextDb.tankCapacity === 'number' && nextDb.tankCapacity >= 100
+        ? { tankCapacity: safeNum(nextDb.tankCapacity, 0, 100, 10000000) }
+        : {}),
       openingTankSeed: safeNum(nextDb.openingTankSeed ?? nextDb.tankBalance ?? 0, 0),
       fleet: sanitizeFleet(nextDb.fleet),
+      tanks: sanitizeTanks(ensureDbTanks(nextDb)),
+      activeTankId: sanitizeId(normalizeTankId(nextDb.activeTankId || DEFAULT_TANK_ID)).slice(0, 40),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -291,17 +355,19 @@ export async function saveCloudWorkspaceSettings(
 
 export async function upsertCloudRecord(uid: string, rec: DayRec): Promise<void> {
   if (!VALID_DATE_RE.test(rec.date)) return;
-  const path = `users/${uid}/records/${rec.date}`;
+  const { docId, payload } = buildRecordPayload(uid, rec);
+  const path = `users/${uid}/records/${docId}`;
   try {
-    const ref = doc(firestoreDb, 'users', uid, 'records', rec.date);
+    const ref = doc(firestoreDb, 'users', uid, 'records', docId);
     const snap = await getDoc(ref);
-    const payload = buildRecordPayload(uid, rec);
     if (snap.exists()) {
       await updateDoc(ref, {
+        tankId: payload.tankId,
         receiptId: payload.receiptId,
         prevMeter: payload.prevMeter,
         todayMeter: payload.todayMeter,
         dispensed: payload.dispensed,
+        meterRollover: payload.meterRollover,
         entries: payload.entries,
         vehSum: payload.vehSum,
         fueledCount: payload.fueledCount,
@@ -330,12 +396,14 @@ export async function upsertCloudRecord(uid: string, rec: DayRec): Promise<void>
 export async function toggleCloudRecordLock(
   uid: string,
   date: string,
-  locked: boolean
+  locked: boolean,
+  tankId?: string
 ): Promise<void> {
   if (!VALID_DATE_RE.test(date)) return;
-  const path = `users/${uid}/records/${date}`;
+  const docId = getRecordDocId(tankId, date);
+  const path = `users/${uid}/records/${docId}`;
   try {
-    await updateDoc(doc(firestoreDb, 'users', uid, 'records', date), {
+    await updateDoc(doc(firestoreDb, 'users', uid, 'records', docId), {
       locked,
       updatedAt: serverTimestamp(),
     });
@@ -344,11 +412,16 @@ export async function toggleCloudRecordLock(
   }
 }
 
-export async function deleteCloudRecord(uid: string, date: string): Promise<void> {
+export async function deleteCloudRecord(
+  uid: string,
+  date: string,
+  tankId?: string
+): Promise<void> {
   if (!VALID_DATE_RE.test(date)) return;
-  const path = `users/${uid}/records/${date}`;
+  const docId = getRecordDocId(tankId, date);
+  const path = `users/${uid}/records/${docId}`;
   try {
-    await deleteDoc(doc(firestoreDb, 'users', uid, 'records', date));
+    await deleteDoc(doc(firestoreDb, 'users', uid, 'records', docId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -363,11 +436,14 @@ export async function upsertCloudRefill(uid: string, refill: Refill): Promise<vo
     const snap = await getDoc(ref);
     if (snap.exists()) {
       await updateDoc(ref, {
+        tankId: payload.tankId,
         date: payload.date,
         qty: payload.qty,
         supplier: payload.supplier,
         time: typeof payload.time === 'string' ? payload.time : '',
         remarks: typeof payload.remarks === 'string' ? payload.remarks : '',
+        verified: Boolean(payload.verified),
+        verifiedAt: typeof payload.verifiedAt === 'string' ? payload.verifiedAt : '',
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -445,10 +521,10 @@ export async function uploadFullDbToCloud(
   let skippedLocked = 0;
 
   for (const rec of validRecords) {
-    const payload = buildRecordPayload(uid, rec);
-    const ref = doc(firestoreDb, 'users', uid, 'records', rec.date);
-    if (existingRecords.has(rec.date)) {
-      if (existingRecords.get(rec.date) === true) {
+    const { docId, payload } = buildRecordPayload(uid, rec);
+    const ref = doc(firestoreDb, 'users', uid, 'records', docId);
+    if (existingRecords.has(docId)) {
+      if (existingRecords.get(docId) === true) {
         skippedLocked += 1;
         continue;
       }
@@ -456,10 +532,12 @@ export async function uploadFullDbToCloud(
         kind: 'update',
         ref,
         data: {
+          tankId: payload.tankId,
           receiptId: payload.receiptId,
           prevMeter: payload.prevMeter,
           todayMeter: payload.todayMeter,
           dispensed: payload.dispensed,
+          meterRollover: payload.meterRollover,
           entries: payload.entries,
           vehSum: payload.vehSum,
           fueledCount: payload.fueledCount,
@@ -492,11 +570,14 @@ export async function uploadFullDbToCloud(
         kind: 'update',
         ref,
         data: {
+          tankId: payload.tankId,
           date: payload.date,
           qty: payload.qty,
           supplier: payload.supplier,
           time: typeof payload.time === 'string' ? payload.time : '',
           remarks: typeof payload.remarks === 'string' ? payload.remarks : '',
+          verified: Boolean(payload.verified),
+          verifiedAt: typeof payload.verifiedAt === 'string' ? payload.verifiedAt : '',
           updatedAt: serverTimestamp(),
         },
       });

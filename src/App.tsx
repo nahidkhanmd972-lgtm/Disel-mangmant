@@ -37,6 +37,7 @@ import type {
   AiStatus,
   DB,
   DayRec,
+  FuelTank,
   Lang,
   PendingScanDraft,
   Refill,
@@ -45,8 +46,15 @@ import type {
 } from './types/fuel';
 import {
   DB_STORAGE_KEY,
+  ensureDbTanks,
+  getActiveTank,
+  getTankRecords,
+  getTankRefills,
   loadStoredDB,
+  makeTankSlug,
+  normalizeTankId,
   recalculateTankState,
+  round2,
 } from './utils/fuelLogic';
 import { TRANSLATIONS } from './utils/i18n';
 
@@ -313,17 +321,140 @@ export default function App() {
     scheduleSettingsSync(fbUser, nextDb);
   };
 
-  const handleSaveDayRecord = (rec: DayRec, isLatestDate: boolean) => {
-    const nextRecords = [
-      rec,
-      ...dbRef.current.records.filter((x) => x.date !== rec.date),
-    ].sort((a, b) => b.date.localeCompare(a.date));
+  const handleSelectTank = (tankId: string) => {
+    const tanks = ensureDbTanks(dbRef.current);
+    if (!tanks.some((t) => t.id === tankId)) return;
+    if (dbRef.current.activeTankId === tankId) return;
+    const nextDb: DB = {
+      ...dbRef.current,
+      activeTankId: tankId,
+    };
+    commitDb(nextDb);
+    scheduleSettingsSync(fbUser, nextDb);
+  };
+
+  const handleAddTank = (input: {
+    name: string;
+    capacity: number;
+    openingBalance: number;
+    meterTotal: number;
+    note: string;
+  }) => {
+    const currentTanks = ensureDbTanks(dbRef.current);
+    const id = makeTankSlug(
+      input.name,
+      currentTanks.map((t) => t.id)
+    );
+    const newTank: FuelTank = {
+      id,
+      name: input.name.trim() || `Tank ${currentTanks.length + 1}`,
+      capacity: Math.max(100, input.capacity),
+      openingTankSeed: Math.max(0, input.openingBalance),
+      meterTotal: Math.max(0, input.meterTotal),
+      tankBalance: Math.max(0, input.openingBalance),
+      active: true,
+      ...(input.note.trim() ? { note: input.note.trim() } : {}),
+    };
     const nextDb = recalculateTankState({
       ...dbRef.current,
-      records: nextRecords,
-      meterTotal: isLatestDate ? rec.todayMeter : dbRef.current.meterTotal,
+      tanks: [...currentTanks, newTank],
+      activeTankId: id,
     });
-    const syncedRec = nextDb.records.find((x) => x.date === rec.date) ?? rec;
+    commitDb(nextDb);
+    scheduleSettingsSync(fbUser, nextDb);
+  };
+
+  const handleUpdateTank = (
+    tankId: string,
+    patch: Partial<Pick<FuelTank, 'name' | 'capacity' | 'note' | 'meterTotal' | 'openingTankSeed'>>
+  ) => {
+    const currentTanks = ensureDbTanks(dbRef.current);
+    const nextTanks = currentTanks.map((tank) => {
+      if (tank.id !== tankId) return tank;
+      return {
+        ...tank,
+        ...(patch.name !== undefined ? { name: patch.name.trim() || tank.name } : {}),
+        ...(patch.capacity !== undefined ? { capacity: Math.max(100, patch.capacity) } : {}),
+        ...(patch.openingTankSeed !== undefined
+          ? { openingTankSeed: Math.max(0, patch.openingTankSeed) }
+          : {}),
+        ...(patch.meterTotal !== undefined ? { meterTotal: Math.max(0, patch.meterTotal) } : {}),
+        ...(patch.note !== undefined ? { note: patch.note.trim() || undefined } : {}),
+      };
+    });
+    const nextDb = recalculateTankState({
+      ...dbRef.current,
+      tanks: nextTanks,
+    });
+    commitDb(nextDb);
+    scheduleSettingsSync(fbUser, nextDb);
+  };
+
+  const handleDeleteTank = (tankId: string) => {
+    const currentTanks = ensureDbTanks(dbRef.current);
+    if (currentTanks.length <= 1) return;
+    const tRecords = getTankRecords(dbRef.current.records, tankId);
+    if (tRecords.some((r) => r.locked)) return;
+
+    const removedRefills = dbRef.current.refills.filter(
+      (rf) => normalizeTankId(rf.tankId) === tankId
+    );
+    const nextTanks = currentTanks.filter((t) => t.id !== tankId);
+    const nextRecords = dbRef.current.records.filter(
+      (r) => normalizeTankId(r.tankId) !== tankId
+    );
+    const nextRefills = dbRef.current.refills.filter(
+      (rf) => normalizeTankId(rf.tankId) !== tankId
+    );
+    const nextActiveId =
+      dbRef.current.activeTankId === tankId ? nextTanks[0].id : dbRef.current.activeTankId;
+
+    const nextDb = recalculateTankState({
+      ...dbRef.current,
+      tanks: nextTanks,
+      activeTankId: nextActiveId,
+      records: nextRecords,
+      refills: nextRefills,
+    });
+    commitDb(nextDb);
+    void runCloudTask(async () => {
+      if (!fbUser) return;
+      for (const rec of tRecords) {
+        await deleteCloudRecord(fbUser.uid, rec.date, tankId);
+      }
+      for (const rf of removedRefills) {
+        await deleteCloudRefill(fbUser.uid, rf.id);
+      }
+      await saveCloudWorkspaceSettings(fbUser, nextDb);
+    });
+  };
+
+  const handleSaveDayRecord = (rec: DayRec, isLatestDate: boolean) => {
+    const targetTankId = normalizeTankId(rec.tankId ?? dbRef.current.activeTankId);
+    const normalizedRec: DayRec = {
+      ...rec,
+      tankId: targetTankId,
+    };
+    const nextRecords = [
+      normalizedRec,
+      ...dbRef.current.records.filter(
+        (x) => !(x.date === normalizedRec.date && normalizeTankId(x.tankId) === targetTankId)
+      ),
+    ];
+    const currentTanks = ensureDbTanks(dbRef.current).map((t) =>
+      t.id === targetTankId && isLatestDate
+        ? { ...t, meterTotal: normalizedRec.todayMeter }
+        : t
+    );
+    const nextDb = recalculateTankState({
+      ...dbRef.current,
+      tanks: currentTanks,
+      records: nextRecords,
+    });
+    const syncedRec =
+      nextDb.records.find(
+        (x) => x.date === normalizedRec.date && normalizeTankId(x.tankId) === targetTankId
+      ) ?? normalizedRec;
     commitDb(nextDb);
     void runCloudTask(async () => {
       if (!fbUser) return;
@@ -333,13 +464,19 @@ export default function App() {
   };
 
   const handleAddRefill = (entry: RefillInput) => {
+    const activeTank = getActiveTank(dbRef.current);
+    const targetTankId = normalizeTankId(entry.tankId || activeTank.id);
+    const isVerified = entry.verified !== false;
     const newRefill: Refill = {
       id: `rf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      tankId: targetTankId,
       date: entry.date,
       time: entry.time,
       qty: entry.qty,
       supplier: entry.supplier,
       remarks: entry.remarks,
+      verified: isVerified,
+      ...(isVerified ? { verifiedAt: new Date().toISOString() } : {}),
     };
     const nextDb = recalculateTankState({
       ...dbRef.current,
@@ -354,13 +491,23 @@ export default function App() {
   };
 
   const handleUpdateRefill = (id: string, entry: RefillInput) => {
+    const existing = dbRef.current.refills.find((rf) => rf.id === id);
+    const targetTankId = normalizeTankId(
+      entry.tankId || existing?.tankId || getActiveTank(dbRef.current).id
+    );
+    const isVerified = entry.verified !== false;
     const updatedRefill: Refill = {
       id,
+      tankId: targetTankId,
       date: entry.date,
       time: entry.time,
       qty: entry.qty,
       supplier: entry.supplier,
       remarks: entry.remarks,
+      verified: isVerified,
+      ...(isVerified
+        ? { verifiedAt: existing?.verifiedAt || new Date().toISOString() }
+        : {}),
     };
     const nextDb = recalculateTankState({
       ...dbRef.current,
@@ -370,6 +517,27 @@ export default function App() {
     void runCloudTask(async () => {
       if (!fbUser) return;
       await upsertCloudRefill(fbUser.uid, updatedRefill);
+      await saveCloudWorkspaceSettings(fbUser, nextDb);
+    });
+  };
+
+  const handleVerifyRefill = (id: string) => {
+    const existing = dbRef.current.refills.find((rf) => rf.id === id);
+    if (!existing || existing.verified !== false) return;
+    const verifiedRefill: Refill = {
+      ...existing,
+      tankId: normalizeTankId(existing.tankId),
+      verified: true,
+      verifiedAt: new Date().toISOString(),
+    };
+    const nextDb = recalculateTankState({
+      ...dbRef.current,
+      refills: dbRef.current.refills.map((rf) => (rf.id === id ? verifiedRefill : rf)),
+    });
+    commitDb(nextDb);
+    void runCloudTask(async () => {
+      if (!fbUser) return;
+      await upsertCloudRefill(fbUser.uid, verifiedRefill);
       await saveCloudWorkspaceSettings(fbUser, nextDb);
     });
   };
@@ -387,41 +555,94 @@ export default function App() {
     });
   };
 
-  const handleUpdateTankCapacity = (capacity: number) => {
-    const nextDb: DB = {
+  const handleUpdateTankCapacity = (capacity: number, tankId?: string) => {
+    const targetId = normalizeTankId(tankId || getActiveTank(dbRef.current).id);
+    const nextTanks = ensureDbTanks(dbRef.current).map((t) =>
+      t.id === targetId ? { ...t, capacity: Math.max(100, capacity) } : t
+    );
+    const nextDb = recalculateTankState({
       ...dbRef.current,
-      tankCapacity: capacity,
-    };
+      tanks: nextTanks,
+    });
     commitDb(nextDb);
     scheduleSettingsSync(fbUser, nextDb);
   };
 
-  const handleToggleLock = (date: string) => {
-    const existing = dbRef.current.records.find((x) => x.date === date);
+  const handleUpdateTankBalance = (
+    targetBalance: number,
+    tankId?: string
+  ): { appliedBalance: number; clamped: boolean } => {
+    const targetId = normalizeTankId(tankId || getActiveTank(dbRef.current).id);
+    const tRecords = getTankRecords(dbRef.current.records, targetId);
+    const tRefills = getTankRefills(dbRef.current.refills, targetId).filter(
+      (r) => r.verified !== false
+    );
+    const totalVerifiedRefills = round2(
+      tRefills.reduce((sum, r) => sum + (Number(r.qty) || 0), 0)
+    );
+    const totalDispensed = round2(
+      tRecords.reduce((sum, r) => sum + (Number(r.dispensed) || 0), 0)
+    );
+    const rawSeed = round2(targetBalance - totalVerifiedRefills + totalDispensed);
+    const clamped = rawSeed < 0;
+    const nextSeed = clamped ? 0 : rawSeed;
+    const appliedBalance = round2(nextSeed + totalVerifiedRefills - totalDispensed);
+
+    const nextTanks = ensureDbTanks(dbRef.current).map((t) =>
+      t.id === targetId ? { ...t, openingTankSeed: nextSeed } : t
+    );
+    const nextDb = recalculateTankState({
+      ...dbRef.current,
+      tanks: nextTanks,
+    });
+    commitDb(nextDb);
+    scheduleSettingsSync(fbUser, nextDb);
+    return { appliedBalance, clamped };
+  };
+
+  const handleToggleLock = (date: string, tankId?: string) => {
+    const targetTankId = tankId ? normalizeTankId(tankId) : undefined;
+    const existing = dbRef.current.records.find(
+      (x) =>
+        x.date === date &&
+        (targetTankId ? normalizeTankId(x.tankId) === targetTankId : true)
+    );
     if (!existing) return;
+    const resolvedTankId = normalizeTankId(existing.tankId);
     const nextLocked = !existing.locked;
     const nextDb: DB = {
       ...dbRef.current,
       records: dbRef.current.records.map((x) =>
-        x.date === date ? { ...x, locked: nextLocked } : x
+        x.date === date && normalizeTankId(x.tankId) === resolvedTankId
+          ? { ...x, locked: nextLocked }
+          : x
       ),
     };
     commitDb(nextDb);
     void runCloudTask(async () => {
       if (!fbUser) return;
-      await toggleCloudRecordLock(fbUser.uid, date, nextLocked);
+      await toggleCloudRecordLock(fbUser.uid, date, nextLocked, resolvedTankId);
     });
   };
 
-  const handleDeleteRecord = (date: string) => {
+  const handleDeleteRecord = (date: string, tankId?: string) => {
+    const targetTankId = tankId ? normalizeTankId(tankId) : undefined;
+    const existing = dbRef.current.records.find(
+      (x) =>
+        x.date === date &&
+        (targetTankId ? normalizeTankId(x.tankId) === targetTankId : true)
+    );
+    const resolvedTankId = normalizeTankId(existing?.tankId ?? targetTankId);
     const nextDb = recalculateTankState({
       ...dbRef.current,
-      records: dbRef.current.records.filter((x) => x.date !== date),
+      records: dbRef.current.records.filter(
+        (x) => !(x.date === date && normalizeTankId(x.tankId) === resolvedTankId)
+      ),
     });
     commitDb(nextDb);
     void runCloudTask(async () => {
       if (!fbUser) return;
-      await deleteCloudRecord(fbUser.uid, date);
+      await deleteCloudRecord(fbUser.uid, date, resolvedTankId);
       await saveCloudWorkspaceSettings(fbUser, nextDb);
     });
   };
@@ -551,6 +772,7 @@ export default function App() {
           <DashboardView
             db={db}
             today={today}
+            lang={lang === 'bn' ? 'bn' : 'en'}
             aiConnected={aiStatus.connected}
             onOpenCalculator={() => setTab('calc')}
             onOpenScanner={() => setScannerOpen(true)}
@@ -559,6 +781,8 @@ export default function App() {
             onOpenProfile={() => setTab('set')}
             onOpenSettings={() => setTab('set')}
             onOpenAi={() => setTab('ai')}
+            onSelectTank={handleSelectTank}
+            onManageTanks={() => setTab('set')}
           />
         )}
 
@@ -570,8 +794,11 @@ export default function App() {
             saveLabel={t.save}
             onAddFleet={handleAddFleet}
             onSaveDayRecord={handleSaveDayRecord}
+            onSelectTank={handleSelectTank}
+            onManageTanks={() => setTab('set')}
             onOpenTank={() => setTab('tank')}
             onOpenScanner={() => setScannerOpen(true)}
+            onOpenAi={() => setTab('ai')}
             pendingScanDraft={pendingScanDraft}
             onClearScanDraft={() => setPendingScanDraft(null)}
           />
@@ -585,7 +812,11 @@ export default function App() {
             onAddRefill={handleAddRefill}
             onUpdateRefill={handleUpdateRefill}
             onDeleteRefill={handleDeleteRefill}
+            onVerifyRefill={handleVerifyRefill}
             onUpdateTankCapacity={handleUpdateTankCapacity}
+            onUpdateTankBalance={handleUpdateTankBalance}
+            onSelectTank={handleSelectTank}
+            onManageTanks={() => setTab('set')}
             onOpenAi={() => setTab('ai')}
             dailyReceiptTitle={t.dailyReceipt}
             printLabel={t.printPdf}
@@ -601,6 +832,8 @@ export default function App() {
             user={user}
             onToggleLock={handleToggleLock}
             onDeleteRecord={handleDeleteRecord}
+            onSelectTank={handleSelectTank}
+            onManageTanks={() => setTab('set')}
           />
         )}
 
@@ -637,6 +870,9 @@ export default function App() {
             }}
             onUploadLocalToCloud={handleUploadLocalToCloud}
             onSignInGoogle={() => setShowAuth(true)}
+            onAddTank={handleAddTank}
+            onUpdateTank={handleUpdateTank}
+            onDeleteTank={handleDeleteTank}
           />
         )}
       </main>

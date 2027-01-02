@@ -1,13 +1,17 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Calendar,
   Check,
+  CheckCircle2,
+  Clock,
   FileDown,
   FileSpreadsheet,
+  Fuel,
   Loader2,
   Pencil,
-  Save,
   Share2,
+  ShieldCheck,
   Sparkles,
   Trash2,
   X,
@@ -15,23 +19,34 @@ import {
 import type { DB, Refill } from '../types/fuel';
 import {
   buildReceiptCsv,
+  computePercentOfCapacity,
+  detectFuelAlerts,
+  ensureDbTanks,
   formatDisplayDate,
   formatDisplayTime,
   formatReceiptShareText,
-  getEffectiveTankCapacity,
+  formatSixDigitMeter,
+  getActiveTank,
   getTankDaySummary,
+  getTankRecords,
+  getTankRefills,
   getTankStatus,
   round2,
   unitAbbr,
 } from '../utils/fuelLogic';
+import { AlertsStrip } from './AlertsStrip';
+import { OfficeReportCard } from './OfficeReportCard';
+import { TankSwitcherBar } from './TankSwitcherBar';
 import { TankVisualCard } from './TankVisualCard';
 
 export interface RefillInput {
+  tankId: string;
   date: string;
   time: string;
   qty: number;
   supplier: string;
   remarks: string;
+  verified: boolean;
 }
 
 interface TankReceiptViewProps {
@@ -41,7 +56,11 @@ interface TankReceiptViewProps {
   onAddRefill: (entry: RefillInput) => void;
   onUpdateRefill: (id: string, entry: RefillInput) => void;
   onDeleteRefill: (id: string) => void;
-  onUpdateTankCapacity: (capacity: number) => void;
+  onVerifyRefill?: (id: string) => void;
+  onUpdateTankCapacity: (capacity: number, tankId?: string) => void;
+  onUpdateTankBalance?: (balance: number, tankId?: string) => { appliedBalance: number; clamped: boolean } | void;
+  onSelectTank?: (tankId: string) => void;
+  onManageTanks?: () => void;
   onOpenAi: () => void;
   dailyReceiptTitle: string;
   printLabel: string;
@@ -62,7 +81,11 @@ export function TankReceiptView({
   onAddRefill,
   onUpdateRefill,
   onDeleteRefill,
+  onVerifyRefill,
   onUpdateTankCapacity,
+  onUpdateTankBalance,
+  onSelectTank,
+  onManageTanks,
   onOpenAi,
   dailyReceiptTitle,
   printLabel,
@@ -77,6 +100,7 @@ export function TankReceiptView({
   const [rfSupplier, setRfSupplier] = useState('');
   const [rfRemarks, setRfRemarks] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingVerified, setEditingVerified] = useState<boolean>(true);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showAllHistory, setShowAllHistory] = useState(false);
   const [rfErr, setRfErr] = useState('');
@@ -90,26 +114,106 @@ export function TankReceiptView({
   const formRef = useRef<HTMLDivElement | null>(null);
 
   const abbr = unitAbbr(db.unit);
-  const daySummary = useMemo(() => getTankDaySummary(db, viewDate), [db, viewDate]);
-  const tankCapacity = useMemo(() => getEffectiveTankCapacity(db), [db]);
+  const tanks = useMemo(() => ensureDbTanks(db), [db]);
+  const activeTank = useMemo(() => getActiveTank(db), [db]);
+  const tankRecords = useMemo(
+    () =>
+      getTankRecords(db.records, activeTank.id).sort((a, b) =>
+        b.date.localeCompare(a.date)
+      ),
+    [db.records, activeTank.id]
+  );
+  const tankRefills = useMemo(
+    () => getTankRefills(db.refills, activeTank.id),
+    [db.refills, activeTank.id]
+  );
+  const daySummary = useMemo(
+    () => getTankDaySummary(db, viewDate, activeTank.id),
+    [db, viewDate, activeTank.id]
+  );
+  const tankCapacity = activeTank.capacity > 0 ? activeTank.capacity : 0;
+  const capacitySet = tankCapacity > 0;
   const tankStatus = useMemo(
     () => getTankStatus(daySummary.closingBalance, tankCapacity),
     [daySummary.closingBalance, tankCapacity]
   );
 
+  const openPct = capacitySet
+    ? computePercentOfCapacity(Math.max(0, daySummary.openingBalance), tankCapacity)
+    : 0;
+  const refillPct = capacitySet
+    ? computePercentOfCapacity(daySummary.newRefill, tankCapacity)
+    : 0;
+  const usedPct = capacitySet
+    ? computePercentOfCapacity(daySummary.dispensedToday, tankCapacity)
+    : 0;
+  const closePct = capacitySet
+    ? computePercentOfCapacity(Math.max(0, daySummary.closingBalance), tankCapacity)
+    : 0;
+
+  const allAlerts = useMemo(() => detectFuelAlerts(db, viewDate), [db, viewDate]);
+  const tankAlerts = useMemo(
+    () => allAlerts.filter((a) => a.tankId === activeTank.id),
+    [allAlerts, activeTank.id]
+  );
+  const alertCountsByTank = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const a of allAlerts) {
+      map.set(a.tankId, (map.get(a.tankId) ?? 0) + 1);
+    }
+    return map;
+  }, [allAlerts]);
+
   const sortedRefills = useMemo(() => {
-    return [...db.refills].sort((a, b) => {
+    return [...tankRefills].sort((a, b) => {
       const dateCmp = b.date.localeCompare(a.date);
       if (dateCmp !== 0) return dateCmp;
       return (b.time ?? '').localeCompare(a.time ?? '');
     });
-  }, [db.refills]);
+  }, [tankRefills]);
 
-  const visibleRefills = showAllHistory ? sortedRefills : sortedRefills.slice(0, 5);
+  const visibleRefills = showAllHistory ? sortedRefills : sortedRefills.slice(0, 6);
+  const pendingRefillsCount = useMemo(
+    () => sortedRefills.filter((r) => r.verified === false).length,
+    [sortedRefills]
+  );
+  const pendingForDay = daySummary.pendingRefill ?? 0;
+
   const activeReceipt =
-    db.records.find((r) => r.date === selectedReceiptDate) ??
-    db.records.find((r) => r.date === viewDate) ??
-    db.records[0];
+    tankRecords.find((r) => r.date === selectedReceiptDate) ??
+    tankRecords.find((r) => r.date === viewDate) ??
+    tankRecords[0];
+
+  // Live preview calculation for the refill quantity currently typed
+  const previewQty = Number(rfQty);
+  const hasValidPreviewQty = Number.isFinite(previewQty) && previewQty > 0;
+  const previewSummary = useMemo(
+    () => getTankDaySummary(db, rfDate || viewDate, activeTank.id),
+    [db, rfDate, viewDate, activeTank.id]
+  );
+  const previewBaseBalance = useMemo(() => {
+    if (!editingId) return previewSummary.closingBalance;
+    const oldRefill = tankRefills.find((r) => r.id === editingId);
+    if (oldRefill && oldRefill.date === rfDate && oldRefill.verified !== false) {
+      return round2(previewSummary.closingBalance - oldRefill.qty);
+    }
+    return previewSummary.closingBalance;
+  }, [editingId, previewSummary.closingBalance, rfDate, tankRefills]);
+  const previewNewTotal = hasValidPreviewQty
+    ? round2(previewBaseBalance + round2(previewQty))
+    : previewBaseBalance;
+  const previewBasePct = capacitySet
+    ? computePercentOfCapacity(Math.max(0, previewBaseBalance), tankCapacity)
+    : 0;
+  const previewAddPct =
+    capacitySet && hasValidPreviewQty
+      ? computePercentOfCapacity(round2(previewQty), tankCapacity)
+      : 0;
+  const previewPct = capacitySet
+    ? computePercentOfCapacity(Math.max(0, previewNewTotal), tankCapacity)
+    : 0;
+  const previewOverCapacity =
+    capacitySet && hasValidPreviewQty && previewNewTotal > tankCapacity;
 
   const handleViewDateChange = (nextDate: string) => {
     if (!nextDate) return;
@@ -119,6 +223,7 @@ export function TankReceiptView({
 
   const resetForm = (targetDate = viewDate) => {
     setEditingId(null);
+    setEditingVerified(true);
     setRfQty('');
     setRfDate(targetDate);
     setRfTime(getNowTimeHHMM());
@@ -127,7 +232,7 @@ export function TankReceiptView({
     setRfErr('');
   };
 
-  const handleSubmitRefill = () => {
+  const handleSubmitRefill = (verified: boolean) => {
     setRfErr('');
     setRfSuccess('');
     const qty = Number(rfQty);
@@ -140,25 +245,31 @@ export function TankReceiptView({
       return;
     }
     const payload: RefillInput = {
+      tankId: activeTank.id,
       date: rfDate,
       time: rfTime || getNowTimeHHMM(),
       qty: round2(qty),
       supplier: rfSupplier.trim(),
       remarks: rfRemarks.trim(),
+      verified,
     };
 
     if (editingId) {
       onUpdateRefill(editingId, payload);
       setViewDate(payload.date);
       setRfSuccess(
-        `Updated refill (${payload.qty.toLocaleString()} ${abbr}).`
+        verified
+          ? `Updated & verified ${payload.qty.toLocaleString()} ${abbr} in ${activeTank.name}.`
+          : `Updated ${payload.qty.toLocaleString()} ${abbr} as pending verification in ${activeTank.name}.`
       );
       resetForm(payload.date);
     } else {
       onAddRefill(payload);
       setViewDate(payload.date);
       setRfSuccess(
-        `Saved ${payload.qty.toLocaleString()} ${abbr} refill for ${formatDisplayDate(payload.date)}.`
+        verified
+          ? `Verified & added ${payload.qty.toLocaleString()} ${abbr} to ${activeTank.name} balance.`
+          : `Saved ${payload.qty.toLocaleString()} ${abbr} as pending. Tap Verify in History after checking slip.`
       );
       resetForm(payload.date);
     }
@@ -169,6 +280,7 @@ export function TankReceiptView({
     setRfSuccess('');
     setConfirmDeleteId(null);
     setEditingId(refill.id);
+    setEditingVerified(refill.verified !== false);
     setRfQty(String(refill.qty));
     setRfDate(refill.date);
     setRfTime(refill.time || '09:00');
@@ -181,7 +293,15 @@ export function TankReceiptView({
     onDeleteRefill(refill.id);
     if (editingId === refill.id) resetForm(viewDate);
     setConfirmDeleteId(null);
-    setRfSuccess(`Deleted ${refill.qty.toLocaleString()} ${abbr} refill.`);
+    setRfSuccess(`Deleted ${refill.qty.toLocaleString()} ${abbr} refill from ${activeTank.name}.`);
+  };
+
+  const handleQuickVerify = (refill: Refill) => {
+    if (!onVerifyRefill) return;
+    onVerifyRefill(refill.id);
+    setRfSuccess(
+      `Verified +${refill.qty.toLocaleString()} ${abbr} — added to ${activeTank.name} live balance.`
+    );
   };
 
   const handleAiCheck = async () => {
@@ -189,21 +309,25 @@ export function TankReceiptView({
     setAiLoading(true);
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 28000);
+    const alertSummary =
+      tankAlerts.length > 0
+        ? tankAlerts.map((a) => `${a.code}: ${a.titleEn}`).join('; ')
+        : 'No alerts detected.';
     try {
       const response = await fetch('/api/fuel-ai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: 'auto',
-          question: `Check tank status for ${viewDate}: opening ${daySummary.openingBalance} ${abbr}, refill ${daySummary.newRefill} ${abbr}, used ${daySummary.dispensedToday} ${abbr}, closing ${daySummary.closingBalance} ${abbr} of ${tankCapacity} ${abbr} (${tankStatus.percent}%). Reply in 2 short sentences.`,
+          question: `Check tank "${activeTank.name}" for ${viewDate}: opening ${daySummary.openingBalance} ${abbr}, verified refill ${daySummary.newRefill} ${abbr}, pending unverified refill ${pendingForDay} ${abbr}, used ${daySummary.dispensedToday} ${abbr}, closing ${daySummary.closingBalance} ${abbr} of ${tankCapacity} ${abbr} (${tankStatus.percent}%). Detected alerts: ${alertSummary}. Give a clear, helpful 2-3 sentence check mentioning any shortage, over-entry, or pending refill.`,
           snapshot: {
             company: db.company,
             unit: db.unit,
             tankBalance: daySummary.closingBalance,
-            meterTotal: db.meterTotal,
+            meterTotal: activeTank.meterTotal,
             fleetCount: db.fleet.length,
-            records: db.records.slice(0, 10),
-            refills: db.refills.slice(0, 10),
+            records: tankRecords.slice(0, 10),
+            refills: tankRefills.slice(0, 10),
           },
         }),
         signal: controller.signal,
@@ -234,14 +358,14 @@ export function TankReceiptView({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `Fuel-${activeReceipt.date}.csv`;
+    link.download = `Fuel-${activeTank.id}-${activeReceipt.date}.csv`;
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleShare = () => {
     if (!activeReceipt) return;
-    const text = formatReceiptShareText(db.company, activeReceipt, db.unit);
+    const text = `${activeTank.name}\n${formatReceiptShareText(db.company, activeReceipt, db.unit)}`;
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       navigator.clipboard.writeText(text).catch(() => {});
     }
@@ -250,15 +374,16 @@ export function TankReceiptView({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Simple Page Header */}
+    <div className="space-y-5">
+      {/* Page Header */}
       <div className="no-print flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="font-display text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white sm:text-3xl">
-            Tank
+            {activeTank.name}
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Next day&apos;s opening balance updates automatically.
+            Capacity {tankCapacity.toLocaleString()} {abbr} · Meter {formatSixDigitMeter(activeTank.meterTotal)}
+            {pendingRefillsCount > 0 ? ` · ${pendingRefillsCount} pending verify` : ''}
           </p>
         </div>
 
@@ -267,7 +392,7 @@ export function TankReceiptView({
             type="button"
             disabled={aiLoading}
             onClick={() => void handleAiCheck()}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-sky-500/12 px-3.5 py-2 text-xs font-semibold text-sky-600 transition-colors hover:bg-sky-500/20 disabled:opacity-60 dark:text-sky-300"
+            className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-sky-500/12 px-3.5 py-2 text-xs font-semibold text-sky-600 transition-colors hover:bg-sky-500/20 disabled:opacity-60 dark:text-sky-300"
           >
             {aiLoading ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -292,7 +417,87 @@ export function TankReceiptView({
         </div>
       </div>
 
-      {/* Inline AI Advice (only when tapped) */}
+      {/* Multi-Tank Switcher Tabs */}
+      {onSelectTank && (
+        <TankSwitcherBar
+          tanks={tanks}
+          selectedTankId={activeTank.id}
+          onSelectTank={(id) => {
+            resetForm(viewDate);
+            setSelectedReceiptDate('');
+            onSelectTank(id);
+          }}
+          unit={db.unit}
+          onManageTanks={onManageTanks}
+          alertCountsByTank={alertCountsByTank}
+        />
+      )}
+
+      {/* Compact All-Tanks Overview Strip when 2+ tanks exist */}
+      {tanks.length > 1 && onSelectTank && (
+        <section
+          aria-label="All diesel tanks overview"
+          className="no-print grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5"
+        >
+          {tanks.map((tank) => {
+            const sum = getTankDaySummary(db, viewDate, tank.id);
+            const st = getTankStatus(sum.closingBalance, tank.capacity);
+            const isSelected = tank.id === activeTank.id;
+            const barColor =
+              st.level === 'critical'
+                ? 'bg-rose-500'
+                : st.level === 'low'
+                ? 'bg-amber-500'
+                : 'bg-emerald-500';
+            return (
+              <button
+                key={tank.id}
+                type="button"
+                onClick={() => {
+                  resetForm(viewDate);
+                  setSelectedReceiptDate('');
+                  onSelectTank(tank.id);
+                }}
+                className={`rounded-2xl border p-3 text-left transition-colors ${
+                  isSelected
+                    ? 'border-sky-500 bg-sky-500/10 dark:bg-sky-500/15'
+                    : 'border-slate-200 bg-white hover:border-sky-400/60 dark:border-white/[0.08] dark:bg-[#0D1A30]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="truncate text-xs font-bold text-slate-900 dark:text-white">
+                    {tank.name}
+                  </span>
+                  <Fuel className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                </div>
+                <div className="mt-1 font-mono text-sm font-extrabold tabular-nums text-slate-900 dark:text-white">
+                  {Math.round(sum.closingBalance).toLocaleString()} {abbr}
+                </div>
+                <div className="mt-0.5 text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                  of {tank.capacity.toLocaleString()} {abbr} · {st.percent}%
+                </div>
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-white/[0.1]">
+                  <div
+                    className={`h-full rounded-full transition-all ${barColor}`}
+                    style={{ width: `${Math.min(100, Math.max(0, st.percent))}%` }}
+                  />
+                </div>
+              </button>
+            );
+          })}
+        </section>
+      )}
+
+      {/* Deterministic Tank Alerts */}
+      {tankAlerts.length > 0 && (
+        <AlertsStrip
+          alerts={tankAlerts}
+          onAskAi={() => void handleAiCheck()}
+          aiLoading={aiLoading}
+        />
+      )}
+
+      {/* Inline AI Advice */}
       {(aiAdvice || aiError) && (
         <div
           role={aiError ? 'alert' : 'status'}
@@ -308,7 +513,7 @@ export function TankReceiptView({
             </div>
             <p className="leading-relaxed">{aiError || aiAdvice}</p>
           </div>
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex shrink-0 items-center gap-1">
             {!aiError && (
               <button
                 type="button"
@@ -333,24 +538,31 @@ export function TankReceiptView({
         </div>
       )}
 
-      {/* Calm Single Hero Tank Gauge Card */}
+      {/* Hero Tank Gauge Card for Active Tank */}
       <div className="no-print">
         <TankVisualCard
           balance={daySummary.closingBalance}
           capacity={tankCapacity}
+          openingBalance={daySummary.openingBalance}
+          refillToday={daySummary.newRefill}
           dispensedToday={daySummary.dispensedToday}
           percent={tankStatus.percent}
           level={tankStatus.level}
           unitAbbrLabel={abbr}
           statusLabel={tankStatus.label}
-          statusSubtitle={tankStatus.subtitle}
-          onUpdateCapacity={onUpdateTankCapacity}
+          statusSubtitle={`${activeTank.name} · ${tankStatus.subtitle}`}
+          onUpdateCapacity={(nextCap) => onUpdateTankCapacity(nextCap, activeTank.id)}
+          onUpdateBalance={
+            onUpdateTankBalance
+              ? (nextBal) => onUpdateTankBalance(nextBal, activeTank.id)
+              : undefined
+          }
         />
       </div>
 
       {/* Main 2-Column Clean Workspace */}
       <div className="no-print grid gap-6 lg:grid-cols-12">
-        {/* Left: Simple Add / Edit Refill Form */}
+        {/* Left: Add / Edit Refill Form with Live Math Preview & 2-Button Verify Flow */}
         <section
           ref={formRef}
           aria-labelledby="refill-form-title"
@@ -358,14 +570,19 @@ export function TankReceiptView({
         >
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-2">
-              <h2 id="refill-form-title" className="font-display text-base font-bold text-slate-900 dark:text-white">
-                {editingId ? 'Edit Refill' : 'Add Fuel Refill'}
-              </h2>
+              <div>
+                <h2 id="refill-form-title" className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  {editingId ? `Edit Refill · ${activeTank.name}` : `Add Fuel Refill · ${activeTank.name}`}
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  Check the math below, then verify to add live or save as pending.
+                </p>
+              </div>
               {editingId && (
                 <button
                   type="button"
                   onClick={() => resetForm(viewDate)}
-                  className="text-xs font-semibold text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
+                  className="shrink-0 text-xs font-semibold text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
                 >
                   Cancel
                 </button>
@@ -375,7 +592,7 @@ export function TankReceiptView({
             <div className="space-y-3.5">
               <div>
                 <label htmlFor="refill-qty" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-400">
-                  Quantity ({db.unit}) *
+                  Refill Quantity ({db.unit}) *
                 </label>
                 <div className="flex overflow-hidden rounded-xl border border-slate-300/90 bg-white focus-within:border-sky-500 focus-within:ring-2 focus-within:ring-sky-500/20 dark:border-white/[0.12] dark:bg-[#09101F]">
                   <input
@@ -384,7 +601,7 @@ export function TankReceiptView({
                     min={0}
                     step="0.01"
                     inputMode="decimal"
-                    placeholder="20000"
+                    placeholder="12000"
                     value={rfQty}
                     onChange={(e) => setRfQty(e.target.value)}
                     className="min-h-[46px] w-full bg-transparent px-3.5 py-2 font-mono text-base font-bold tabular-nums text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none dark:text-white"
@@ -392,6 +609,63 @@ export function TankReceiptView({
                   <span className="flex items-center pr-3.5 font-mono text-xs font-semibold text-slate-400">
                     {abbr}
                   </span>
+                </div>
+
+                {/* Live Automatic Addition Preview Strip */}
+                <div
+                  data-testid="refill-live-preview"
+                  className={`mt-2 rounded-xl border px-3 py-2.5 text-xs tabular-nums ${
+                    previewOverCapacity
+                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-200'
+                      : hasValidPreviewQty
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-white/[0.08] dark:bg-[#091326] dark:text-slate-300'
+                  }`}
+                >
+                  {hasValidPreviewQty ? (
+                    <div className="space-y-1">
+                      <div className="font-mono font-bold">
+                        {previewBaseBalance.toLocaleString()} {abbr}
+                        {capacitySet ? ` (${previewBasePct}%)` : ''} +{' '}
+                        {round2(previewQty).toLocaleString()} {abbr}
+                        {capacitySet ? ` (+${previewAddPct}%)` : ''} ={' '}
+                        {previewNewTotal.toLocaleString()} {abbr}
+                        {capacitySet ? ` (${previewPct}%)` : ''}
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[11px]">
+                        {!capacitySet ? (
+                          <span>
+                            Set your tank capacity above to see exact % full.
+                          </span>
+                        ) : previewOverCapacity ? (
+                          <>
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>
+                              Over capacity by {round2(previewNewTotal - tankCapacity).toLocaleString()} {abbr} (Capacity: {tankCapacity.toLocaleString()} {abbr})
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>
+                              Capacity: {tankCapacity.toLocaleString()} {abbr} — Tank will be {previewPct}% full
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <span>
+                      Current balance on {formatDisplayDate(rfDate || viewDate)}:{' '}
+                      <strong className="font-mono text-slate-900 dark:text-white">
+                        {previewBaseBalance.toLocaleString()} {abbr}
+                        {capacitySet ? ` (${previewBasePct}%)` : ''}
+                      </strong>
+                      {capacitySet
+                        ? ` of ${tankCapacity.toLocaleString()} ${abbr}. Enter liters added to see the new % full.`
+                        : '. Set your tank capacity above first, then enter refill liters.'}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -424,12 +698,12 @@ export function TankReceiptView({
 
               <div>
                 <label htmlFor="refill-supplier" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-400">
-                  Supplier (optional)
+                  Supplier / Tanker (optional)
                 </label>
                 <input
                   id="refill-supplier"
                   type="text"
-                  placeholder="e.g. Petronas"
+                  placeholder="e.g. Padma Oil / Tanker 04"
                   value={rfSupplier}
                   onChange={(e) => setRfSupplier(e.target.value)}
                   className="field"
@@ -438,12 +712,12 @@ export function TankReceiptView({
 
               <div>
                 <label htmlFor="refill-remarks" className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-400">
-                  Note (optional)
+                  Challan / Note (optional)
                 </label>
                 <input
                   id="refill-remarks"
                   type="text"
-                  placeholder="Tanker delivery note"
+                  placeholder="Delivery slip number or note"
                   value={rfRemarks}
                   onChange={(e) => setRfRemarks(e.target.value)}
                   className="field"
@@ -452,7 +726,7 @@ export function TankReceiptView({
             </div>
           </div>
 
-          <div className="mt-5 space-y-3">
+          <div className="mt-5 space-y-2.5">
             {rfErr && (
               <p role="alert" className="rounded-xl bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-600 dark:text-rose-300">
                 {rfErr}
@@ -466,59 +740,131 @@ export function TankReceiptView({
 
             <button
               type="button"
-              onClick={handleSubmitRefill}
+              onClick={() => handleSubmitRefill(true)}
               className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 transition-colors hover:bg-emerald-400"
             >
-              <Save className="h-4 w-4" aria-hidden="true" />
-              {editingId ? 'Update Refill' : 'Save Refill'}
+              <ShieldCheck className="h-4.5 w-4.5" aria-hidden="true" />
+              {editingId ? 'Update & Verify Now' : 'Verify & Add Now'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleSubmitRefill(false)}
+              className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs font-bold text-amber-800 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+            >
+              <Clock className="h-4 w-4" aria-hidden="true" />
+              {editingId
+                ? editingVerified
+                  ? 'Save as Pending (Unverify)'
+                  : 'Update as Pending'
+                : 'Save as Pending (Verify Later)'}
             </button>
           </div>
         </section>
 
-        {/* Right: Clean Balance Breakdown + Refill History */}
+        {/* Right: Balance Breakdown + Refill History */}
         <div className="flex min-w-0 flex-col gap-6 lg:col-span-7">
           <section aria-labelledby="tank-summary-title" className="panel p-5 sm:p-6">
             <h2 id="tank-summary-title" className="mb-4 font-display text-base font-bold text-slate-900 dark:text-white">
-              Balance Summary · {formatDisplayDate(viewDate)}
+              Balance Summary · {activeTank.name} · {formatDisplayDate(viewDate)}
             </h2>
 
-            <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
+            <dl className={`grid grid-cols-2 gap-3 text-sm ${pendingForDay > 0 ? 'sm:grid-cols-5' : 'sm:grid-cols-4'}`}>
               <div className="panel-soft p-3.5">
-                <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Opening</dt>
+                <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Before Today</dt>
                 <dd data-testid="summary-opening" className="mt-1 font-mono font-bold tabular-nums text-slate-900 dark:text-white">
                   {daySummary.openingBalance.toLocaleString()} {abbr}
                 </dd>
+                {capacitySet && (
+                  <div className="mt-0.5 font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    {openPct}% full
+                  </div>
+                )}
               </div>
               <div className="panel-soft p-3.5">
                 <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-400">+ Refill</dt>
                 <dd data-testid="summary-refill" className="mt-1 font-mono font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
                   {daySummary.newRefill.toLocaleString()} {abbr}
                 </dd>
+                {capacitySet && (
+                  <div className="mt-0.5 font-mono text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                    {daySummary.newRefill > 0 ? `+${refillPct}%` : '0%'}
+                  </div>
+                )}
               </div>
+              {pendingForDay > 0 && (
+                <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5">
+                  <dt className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">Pending</dt>
+                  <dd data-testid="summary-pending" className="mt-1 font-mono font-bold tabular-nums text-amber-800 dark:text-amber-200">
+                    {pendingForDay.toLocaleString()} {abbr}
+                  </dd>
+                  <div className="mt-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                    Verify pending
+                  </div>
+                </div>
+              )}
               <div className="panel-soft p-3.5">
-                <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-400">- Used</dt>
+                <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-400">- Used Today</dt>
                 <dd data-testid="summary-dispensed" className="mt-1 font-mono font-bold tabular-nums text-sky-600 dark:text-sky-400">
                   {daySummary.dispensedToday.toLocaleString()} {abbr}
                 </dd>
+                {capacitySet && (
+                  <div className="mt-0.5 font-mono text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                    {daySummary.dispensedToday > 0 ? `-${usedPct}%` : '0%'}
+                  </div>
+                )}
               </div>
               <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5">
-                <dt className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">= Closing</dt>
+                <dt className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">= Left Now</dt>
                 <dd data-testid="summary-closing" className="mt-1 font-mono font-extrabold tabular-nums text-slate-900 dark:text-white">
                   {daySummary.closingBalance.toLocaleString()} {abbr}
                 </dd>
+                {capacitySet && (
+                  <div className="mt-0.5 font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                    {closePct}% full
+                  </div>
+                )}
               </div>
             </dl>
-            <p className="mt-3 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              Total available: <strong data-testid="summary-available" className="text-slate-800 dark:text-slate-200">{daySummary.totalAvailable.toLocaleString()} {abbr}</strong>
+            <p className="mt-3 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+              {capacitySet ? (
+                <>
+                  Today: <strong className="font-mono text-slate-800 dark:text-slate-100">{openPct}%</strong>
+                  {daySummary.newRefill > 0 && (
+                    <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                      {' '}+ {refillPct}%
+                    </span>
+                  )}
+                  {daySummary.dispensedToday > 0 && (
+                    <span className="font-mono font-semibold text-amber-600 dark:text-amber-400">
+                      {' '}- {usedPct}%
+                    </span>
+                  )}
+                  {' '}= <strong className="font-mono text-emerald-700 dark:text-emerald-300">{closePct}% full</strong>
+                  {' · '}
+                </>
+              ) : null}
+              Available:{' '}
+              <strong data-testid="summary-available" className="text-slate-800 dark:text-slate-200">
+                {daySummary.totalAvailable.toLocaleString()} {abbr}
+              </strong>
+              {pendingForDay > 0 && (
+                <span>
+                  {' · '}
+                  <span className="font-semibold text-amber-600 dark:text-amber-300">
+                    {pendingForDay.toLocaleString()} {abbr} waiting for slip verification
+                  </span>
+                </span>
+              )}
             </p>
           </section>
 
           <section aria-labelledby="refill-history-title" className="panel overflow-hidden">
             <div className="flex items-center justify-between border-b border-slate-200/80 px-5 py-4 dark:border-white/[0.07]">
               <h2 id="refill-history-title" className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Refill History
+                Refill History · {activeTank.name}
               </h2>
-              {sortedRefills.length > 5 && (
+              {sortedRefills.length > 6 && (
                 <button
                   type="button"
                   onClick={() => setShowAllHistory((prev) => !prev)}
@@ -531,12 +877,13 @@ export function TankReceiptView({
 
             {sortedRefills.length === 0 ? (
               <p className="px-5 py-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                No refills saved yet.
+                No refills saved for {activeTank.name} yet.
               </p>
             ) : (
               <ul className="divide-y divide-slate-100 dark:divide-white/[0.06]">
                 {visibleRefills.map((refill) => {
                   const isConfirming = confirmDeleteId === refill.id;
+                  const isVerified = refill.verified !== false;
                   return (
                     <li
                       key={refill.id}
@@ -544,18 +891,40 @@ export function TankReceiptView({
                         editingId === refill.id ? 'bg-sky-500/8' : ''
                       }`}
                     >
-                      <div className="min-w-0">
+                      <div className="min-w-0 space-y-0.5">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-sm font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                          <span
+                            className={`font-mono text-sm font-bold tabular-nums ${
+                              isVerified
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                            }`}
+                          >
                             +{refill.qty.toLocaleString()} {abbr}
                           </span>
                           <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                            {refill.supplier || 'Refill'}
+                            {refill.supplier || 'Diesel Refill'}
                           </span>
                         </div>
-                        <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                          {formatDisplayDate(refill.date)} · {formatDisplayTime(refill.time)}
-                          {refill.remarks ? ` · ${refill.remarks}` : ''}
+
+                        {/* Clear plain-text documentation line required for future audit */}
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
+                          {isVerified ? (
+                            <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              {refill.qty.toLocaleString()} {abbr} added · Verified
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-300">
+                              <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                              {refill.qty.toLocaleString()} {abbr} · Pending verification
+                            </span>
+                          )}
+                          <span className="text-slate-400">·</span>
+                          <span className="text-slate-500 dark:text-slate-400">
+                            {formatDisplayDate(refill.date)} · {formatDisplayTime(refill.time)}
+                            {refill.remarks ? ` · ${refill.remarks}` : ''}
+                          </span>
                         </div>
                       </div>
 
@@ -578,6 +947,16 @@ export function TankReceiptView({
                         </div>
                       ) : (
                         <div className="flex items-center gap-1">
+                          {!isVerified && onVerifyRefill && (
+                            <button
+                              type="button"
+                              onClick={() => handleQuickVerify(refill)}
+                              className="mr-1 inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-emerald-500 px-3 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                            >
+                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                              Verify
+                            </button>
+                          )}
                           <button
                             type="button"
                             aria-label={`Edit refill from ${formatDisplayDate(refill.date)}`}
@@ -607,20 +986,28 @@ export function TankReceiptView({
         </div>
       </div>
 
-      {/* Simple Daily Receipt Card */}
+      {/* Bilingual Office Evening Report */}
+      <OfficeReportCard
+        db={db}
+        date={viewDate}
+        defaultTankId={activeTank.id}
+        defaultLang="bn"
+      />
+
+      {/* Daily Receipt Card (Active Tank) */}
       <section className="panel space-y-4 p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-            {dailyReceiptTitle}
+            {dailyReceiptTitle} · {activeTank.name}
           </h2>
-          {db.records.length > 0 && (
+          {tankRecords.length > 0 && (
             <select
               aria-label="Select receipt date"
               value={activeReceipt?.date ?? ''}
               onChange={(e) => setSelectedReceiptDate(e.target.value)}
               className="no-print rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 dark:border-white/[0.1] dark:bg-[#09101F] dark:text-white"
             >
-              {db.records.map((rec) => (
+              {tankRecords.map((rec) => (
                 <option key={rec.date} value={rec.date}>
                   {formatDisplayDate(rec.date)}
                 </option>
@@ -634,25 +1021,25 @@ export function TankReceiptView({
             <div className="panel-soft grid grid-cols-2 gap-4 p-4 text-xs sm:grid-cols-4">
               <div>
                 <div className="text-slate-500 dark:text-slate-400">Prev Meter</div>
-                <div className="mt-0.5 font-mono text-sm font-bold text-slate-900 dark:text-white tabular-nums">
-                  {activeReceipt.prevMeter}
+                <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                  {formatSixDigitMeter(activeReceipt.prevMeter)}
                 </div>
               </div>
               <div>
                 <div className="text-slate-500 dark:text-slate-400">Today Meter</div>
-                <div className="mt-0.5 font-mono text-sm font-bold text-sky-600 dark:text-sky-400 tabular-nums">
-                  {activeReceipt.todayMeter}
+                <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-sky-600 dark:text-sky-400">
+                  {formatSixDigitMeter(activeReceipt.todayMeter)}
                 </div>
               </div>
               <div>
                 <div className="text-slate-500 dark:text-slate-400">Dispensed</div>
-                <div className="mt-0.5 font-mono text-sm font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
                   {activeReceipt.dispensed.toLocaleString()} {abbr}
                 </div>
               </div>
               <div>
                 <div className="text-slate-500 dark:text-slate-400">Closing Tank</div>
-                <div className="mt-0.5 font-mono text-sm font-bold text-slate-900 dark:text-white tabular-nums">
+                <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
                   {activeReceipt.closeTank.toLocaleString()} {abbr}
                 </div>
               </div>
@@ -687,7 +1074,7 @@ export function TankReceiptView({
           </>
         ) : (
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Save a daily entry to generate your receipt.
+            Save a daily entry for {activeTank.name} to generate its receipt.
           </p>
         )}
       </section>

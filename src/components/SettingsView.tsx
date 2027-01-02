@@ -5,20 +5,30 @@ import {
   Cloud,
   CloudOff,
   Download,
+  Fuel,
   Globe,
   Loader2,
   LogOut,
   Mail,
   MessageCircle,
   Moon,
+  Pencil,
+  Plus,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   Sun,
+  Trash2,
   Upload,
 } from 'lucide-react';
-import type { AiStatus, DB, FuelUnit, Lang, User } from '../types/fuel';
-import { normalizeImportedDB } from '../utils/fuelLogic';
+import type { AiStatus, DB, FuelTank, FuelUnit, Lang, User } from '../types/fuel';
+import {
+  ensureDbTanks,
+  formatSixDigitMeter,
+  getTankRecords,
+  normalizeImportedDB,
+  unitAbbr,
+} from '../utils/fuelLogic';
 
 interface SettingsViewProps {
   db: DB;
@@ -42,6 +52,15 @@ interface SettingsViewProps {
   onSyncNow?: () => void;
   onUploadLocalToCloud?: () => void;
   onSignInGoogle?: () => void;
+  onAddTank?: (input: {
+    name: string;
+    capacity: number;
+    openingBalance: number;
+    meterTotal: number;
+    note: string;
+  }) => void;
+  onUpdateTank?: (tankId: string, patch: Partial<Pick<FuelTank, 'name' | 'capacity' | 'note' | 'meterTotal' | 'openingTankSeed'>>) => void;
+  onDeleteTank?: (tankId: string) => void;
 }
 
 export function SettingsView({
@@ -64,10 +83,111 @@ export function SettingsView({
   onSyncNow,
   onUploadLocalToCloud,
   onSignInGoogle,
+  onAddTank,
+  onUpdateTank,
+  onDeleteTank,
 }: SettingsViewProps) {
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const tanks = ensureDbTanks(db);
+  const abbr = unitAbbr(db.unit);
+  const [tankFormOpen, setTankFormOpen] = useState(false);
+  const [editingTankId, setEditingTankId] = useState<string | null>(null);
+  const [tankName, setTankName] = useState('');
+  const [tankCap, setTankCap] = useState('');
+  const [tankStartBal, setTankStartBal] = useState('0');
+  const [tankStartMeter, setTankStartMeter] = useState('0');
+  const [tankNote, setTankNote] = useState('');
+  const [tankErr, setTankErr] = useState('');
+  const [tankMsg, setTankMsg] = useState('');
+  const [verifyDraft, setVerifyDraft] = useState<{
+    name: string;
+    capacity: number;
+    openingBalance: number;
+    meterTotal: number;
+    note: string;
+  } | null>(null);
+  const [confirmDeleteTankId, setConfirmDeleteTankId] = useState<string | null>(null);
+
+  const openNewTankForm = () => {
+    setEditingTankId(null);
+    setTankName(`Tank ${tanks.length + 1}`);
+    setTankCap('');
+    setTankStartBal('0');
+    setTankStartMeter('0');
+    setTankNote('');
+    setTankErr('');
+    setTankMsg('');
+    setVerifyDraft(null);
+    setTankFormOpen(true);
+  };
+
+  const openEditTankForm = (tank: FuelTank) => {
+    setEditingTankId(tank.id);
+    setTankName(tank.name);
+    setTankCap(String(tank.capacity));
+    setTankStartBal(String(tank.openingTankSeed));
+    setTankStartMeter(String(tank.meterTotal));
+    setTankNote(tank.note ?? '');
+    setTankErr('');
+    setTankMsg('');
+    setVerifyDraft(null);
+    setTankFormOpen(true);
+  };
+
+  const handlePrepareVerifyTank = () => {
+    setTankErr('');
+    setTankMsg('');
+    const name = tankName.trim();
+    const capacity = Number(tankCap);
+    const openingBalance = Number(tankStartBal);
+    const meterTotal = Number(tankStartMeter);
+    if (!name) {
+      setTankErr('Enter a tank name (e.g. Tank 2).');
+      return;
+    }
+    if (!Number.isFinite(capacity) || capacity < 100) {
+      setTankErr('Enter your tank capacity (e.g. 12000, 50000, or 100000).');
+      return;
+    }
+    if (!Number.isFinite(openingBalance) || openingBalance < 0) {
+      setTankErr('Starting balance cannot be negative.');
+      return;
+    }
+    if (!Number.isFinite(meterTotal) || meterTotal < 0 || meterTotal >= 1000000) {
+      setTankErr('6-digit meter reading must be between 0 and 999999.');
+      return;
+    }
+    setVerifyDraft({
+      name: name.slice(0, 60),
+      capacity,
+      openingBalance,
+      meterTotal,
+      note: tankNote.trim().slice(0, 140),
+    });
+  };
+
+  const handleConfirmTank = () => {
+    if (!verifyDraft) return;
+    if (editingTankId) {
+      onUpdateTank?.(editingTankId, {
+        name: verifyDraft.name,
+        capacity: verifyDraft.capacity,
+        openingTankSeed: verifyDraft.openingBalance,
+        meterTotal: verifyDraft.meterTotal,
+        note: verifyDraft.note,
+      });
+      setTankMsg(`Updated ${verifyDraft.name}.`);
+    } else {
+      onAddTank?.(verifyDraft);
+      setTankMsg(`Added & verified ${verifyDraft.name}.`);
+    }
+    setVerifyDraft(null);
+    setEditingTankId(null);
+    setTankFormOpen(false);
+  };
 
   const initials = (user.name || 'U')
     .split(/\s+/)
@@ -290,6 +410,254 @@ export function SettingsView({
           {aiStatus.connected ? 'Active' : 'Offline'}
         </span>
       </section>
+
+      {/* 2B. Diesel Tanks Management (Add, Verify, Edit) */}
+      {(onAddTank || onUpdateTank) && (
+        <section className="panel space-y-4 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="flex items-center gap-2 font-display text-sm font-bold text-slate-900 dark:text-white">
+                <Fuel className="h-4 w-4 text-sky-500" aria-hidden="true" />
+                Diesel Tanks ({tanks.length})
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Add separate tanks (e.g. Tank 1 to Tank 5) with their own capacity and 6-digit meter.
+              </p>
+            </div>
+            {onAddTank && tanks.length < 20 && (
+              <button
+                type="button"
+                onClick={openNewTankForm}
+                className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-sky-500 px-3.5 py-2 text-xs font-bold text-white transition-colors hover:bg-sky-400"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                Add Tank
+              </button>
+            )}
+          </div>
+
+          <ul className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+            {tanks.map((tank) => {
+              const hasLocked = getTankRecords(db.records, tank.id).some((r) => r.locked);
+              const canDelete = tanks.length > 1 && !hasLocked && Boolean(onDeleteTank);
+              const isConfirming = confirmDeleteTankId === tank.id;
+              return (
+                <li
+                  key={tank.id}
+                  className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white">
+                      {tank.name}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                      Cap {tank.capacity.toLocaleString()} {abbr} · Balance{' '}
+                      {tank.tankBalance.toLocaleString()} {abbr} · Meter{' '}
+                      {formatSixDigitMeter(tank.meterTotal)}
+                      {tank.note ? ` · ${tank.note}` : ''}
+                    </div>
+                  </div>
+
+                  {isConfirming ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteTank?.(tank.id);
+                          setConfirmDeleteTankId(null);
+                          setTankMsg(`Removed ${tank.name}.`);
+                        }}
+                        className="min-h-[34px] rounded-lg bg-rose-600 px-3 text-xs font-semibold text-white hover:bg-rose-500"
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteTankId(null)}
+                        className="min-h-[34px] rounded-lg border border-slate-200 px-3 text-xs text-slate-600 dark:border-white/[0.1] dark:text-slate-300"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1">
+                      {onUpdateTank && (
+                        <button
+                          type="button"
+                          aria-label={`Edit ${tank.name}`}
+                          onClick={() => openEditTankForm(tank)}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-sky-500/10 hover:text-sky-600 dark:text-slate-400"
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                      {canDelete && (
+                        <button
+                          type="button"
+                          aria-label={`Delete ${tank.name}`}
+                          onClick={() => setConfirmDeleteTankId(tank.id)}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-rose-500/10 hover:text-rose-500 dark:text-slate-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+
+          {tankFormOpen && (
+            <div className="panel-soft space-y-3 p-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-bold text-slate-900 dark:text-white">
+                  {editingTankId ? 'Edit Tank' : 'New Diesel Tank'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTankFormOpen(false);
+                    setVerifyDraft(null);
+                  }}
+                  className="text-xs font-semibold text-slate-500 hover:text-slate-900 dark:text-slate-400"
+                >
+                  Cancel
+                </button>
+              </div>
+
+              {verifyDraft ? (
+                <div className="space-y-3">
+                  <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs leading-relaxed text-emerald-800 dark:text-emerald-200">
+                    <div className="font-bold">Verify Tank Details</div>
+                    <p className="mt-1 font-mono tabular-nums">
+                      {verifyDraft.name} · Capacity {verifyDraft.capacity.toLocaleString()} {abbr} ·
+                      Start Balance {verifyDraft.openingBalance.toLocaleString()} {abbr} ·
+                      6-Digit Meter {formatSixDigitMeter(verifyDraft.meterTotal)}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={handleConfirmTank}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500"
+                    >
+                      <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                      {editingTankId ? 'Confirm & Update' : 'Confirm & Add Tank'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVerifyDraft(null)}
+                      className="inline-flex min-h-[40px] items-center rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 dark:border-white/[0.12] dark:text-slate-200"
+                    >
+                      Edit Details
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label htmlFor="new-tank-name" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        Tank Name *
+                      </label>
+                      <input
+                        id="new-tank-name"
+                        value={tankName}
+                        onChange={(e) => setTankName(e.target.value)}
+                        placeholder="e.g. Tank 2 – Site B"
+                        className="field mt-1 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="new-tank-cap" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        Diesel Capacity ({abbr}) *
+                      </label>
+                      <input
+                        id="new-tank-cap"
+                        type="number"
+                        min={100}
+                        inputMode="decimal"
+                        placeholder="e.g. 12000, 50000, 100000"
+                        value={tankCap}
+                        onChange={(e) => setTankCap(e.target.value)}
+                        className="field mt-1 font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label htmlFor="new-tank-bal" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        Opening Balance ({abbr})
+                      </label>
+                      <input
+                        id="new-tank-bal"
+                        type="number"
+                        min={0}
+                        inputMode="decimal"
+                        value={tankStartBal}
+                        onChange={(e) => setTankStartBal(e.target.value)}
+                        className="field mt-1 font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="new-tank-meter" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        Starting 6-Digit Meter
+                      </label>
+                      <input
+                        id="new-tank-meter"
+                        type="number"
+                        min={0}
+                        max={999999}
+                        step="0.1"
+                        inputMode="decimal"
+                        value={tankStartMeter}
+                        onChange={(e) => setTankStartMeter(e.target.value)}
+                        className="field mt-1 font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="new-tank-note" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      Location / Note (optional)
+                    </label>
+                    <input
+                      id="new-tank-note"
+                      value={tankNote}
+                      onChange={(e) => setTankNote(e.target.value)}
+                      placeholder="e.g. Main Yard Pump"
+                      className="field mt-1 text-xs"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handlePrepareVerifyTank}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-white hover:bg-sky-400"
+                  >
+                    <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                    Verify &amp; Save Tank
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tankErr && (
+            <p role="alert" className="rounded-xl bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-600 dark:text-rose-300">
+              {tankErr}
+            </p>
+          )}
+          {tankMsg && (
+            <p role="status" className="flex items-center gap-2 rounded-xl bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              {tankMsg}
+            </p>
+          )}
+        </section>
+      )}
 
       {/* 3. General Preferences Card */}
       <section className="panel space-y-4 p-5">

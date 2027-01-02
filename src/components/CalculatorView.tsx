@@ -35,16 +35,24 @@ import {
   computeDispensed,
   computeVehicleSum,
   detectDuplicateVehicles,
+  ensureDbTanks,
   findMissingVehicles,
   formatDisplayDate,
   formatReceiptShareText,
+  formatSixDigitMeter,
+  getActiveTank,
+  getDayPendingRefillTotal,
   getDayRefillTotal,
   getTankDaySummary,
+  getTankRecords,
+  getTankRefills,
   parseSpreadsheetPaste,
   round2,
   unitAbbr,
   validateDaySubmission,
 } from '../utils/fuelLogic';
+import { OfficeReportCard } from './OfficeReportCard';
+import { TankSwitcherBar } from './TankSwitcherBar';
 
 interface CalculatorViewProps {
   db: DB;
@@ -53,8 +61,11 @@ interface CalculatorViewProps {
   saveLabel: string;
   onAddFleet: (vehicleNo: string, type: string) => void;
   onSaveDayRecord: (record: DayRec, isLatestDate: boolean) => void;
+  onSelectTank?: (tankId: string) => void;
+  onManageTanks?: () => void;
   onOpenTank?: () => void;
   onOpenScanner?: () => void;
+  onOpenAi?: () => void;
   pendingScanDraft?: PendingScanDraft | null;
   onClearScanDraft?: () => void;
 }
@@ -94,8 +105,8 @@ function makeRow(
   };
 }
 
-function buildInitialRows(db: DB, targetDate: string): FuelRow[] {
-  const existing = db.records.find((r) => r.date === targetDate);
+function buildInitialRows(db: DB, targetDate: string, tankId: string): FuelRow[] {
+  const existing = getTankRecords(db.records, tankId).find((r) => r.date === targetDate);
   if (existing && existing.entries.length > 0) {
     return existing.entries.map((entry, idx) => ({
       ...entry,
@@ -116,17 +127,33 @@ export function CalculatorView({
   saveLabel,
   onAddFleet,
   onSaveDayRecord,
+  onSelectTank,
+  onManageTanks,
   onOpenTank,
   onOpenScanner,
   pendingScanDraft,
   onClearScanDraft,
 }: CalculatorViewProps) {
+  const tanks = useMemo(() => ensureDbTanks(db), [db]);
+  const activeTank = useMemo(() => getActiveTank(db), [db]);
+  const tankRecords = useMemo(
+    () => getTankRecords(db.records, activeTank.id),
+    [db.records, activeTank.id]
+  );
+  const tankRefills = useMemo(
+    () => getTankRefills(db.refills, activeTank.id),
+    [db.refills, activeTank.id]
+  );
+
   const [date, setDate] = useState(today);
   const [todayMeterRaw, setTodayMeterRaw] = useState(() => {
-    const existing = db.records.find((r) => r.date === today);
+    const existing = tankRecords.find((r) => r.date === today);
     return existing ? String(existing.todayMeter) : '';
   });
-  const [rows, setRows] = useState<FuelRow[]>(() => buildInitialRows(db, today));
+  const [rollover, setRollover] = useState(false);
+  const [rows, setRows] = useState<FuelRow[]>(() =>
+    buildInitialRows(db, today, activeTank.id)
+  );
   const [filterText, setFilterText] = useState('');
   const [showSearch, setShowSearch] = useState(false);
   const [showAddFleet, setShowAddFleet] = useState(false);
@@ -146,19 +173,20 @@ export function CalculatorView({
   const csvInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const tableRef = useRef<HTMLTableElement | null>(null);
+  const prevTankIdRef = useRef(activeTank.id);
 
   const abbr = unitAbbr(db.unit);
   const sortedAsc = useMemo(
-    () => [...db.records].sort((a, b) => a.date.localeCompare(b.date)),
-    [db.records]
+    () => [...tankRecords].sort((a, b) => a.date.localeCompare(b.date)),
+    [tankRecords]
   );
   const prevRec = useMemo(
     () => [...sortedAsc].reverse().find((r) => r.date < date),
     [sortedAsc, date]
   );
   const existingRec = useMemo(
-    () => db.records.find((r) => r.date === date),
-    [db.records, date]
+    () => tankRecords.find((r) => r.date === date),
+    [tankRecords, date]
   );
   const fleetTypeMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -172,9 +200,10 @@ export function CalculatorView({
     ? existingRec.prevMeter
     : prevRec
     ? prevRec.todayMeter
-    : db.meterTotal;
-  const autoOpen = getTankDaySummary(db, date).openingBalance;
-  const dayRefill = getDayRefillTotal(db.refills, date);
+    : activeTank.meterTotal;
+  const autoOpen = getTankDaySummary(db, date, activeTank.id).openingBalance;
+  const dayRefill = getDayRefillTotal(tankRefills, date, false);
+  const dayPendingRefill = getDayPendingRefillTotal(tankRefills, date);
 
   const activeRows = useMemo(
     () => rows.filter((r) => r.vehicle.trim() !== '' || (Number(r.liters) || 0) > 0),
@@ -192,12 +221,39 @@ export function CalculatorView({
   );
 
   const startMeter = resetNew ?? autoPrev;
+  const numericToday = Number(todayMeterRaw);
+  const isLowerThanStart =
+    todayMeterRaw.trim() !== '' &&
+    Number.isFinite(numericToday) &&
+    resetNew === null &&
+    numericToday < startMeter;
   const liveDisp =
-    todayMeterRaw.trim() !== '' && Number.isFinite(Number(todayMeterRaw))
-      ? computeDispensed(Number(todayMeterRaw), startMeter)
+    todayMeterRaw.trim() !== '' && Number.isFinite(numericToday)
+      ? computeDispensed(numericToday, startMeter, rollover)
       : 0;
   const liveDiff = round2(liveDisp - vehSum);
   const liveClose = computeClosingTank(autoOpen, dayRefill, liveDisp);
+
+  useEffect(() => {
+    if (prevTankIdRef.current === activeTank.id) return;
+    prevTankIdRef.current = activeTank.id;
+    const match = getTankRecords(db.records, activeTank.id).find((r) => r.date === date);
+    setResetNew(null);
+    setRollover(Boolean(match?.meterRollover));
+    setErrorMsg('');
+    setStatusMsg('');
+    if (match) {
+      setTodayMeterRaw(String(match.todayMeter));
+      setRows(
+        match.entries.length > 0
+          ? match.entries.map((e, idx) => ({ ...e, serial: idx + 1, note: e.note ?? '' }))
+          : buildInitialRows(db, date, activeTank.id)
+      );
+    } else {
+      setTodayMeterRaw('');
+      setRows(buildInitialRows(db, date, activeTank.id));
+    }
+  }, [activeTank.id, date, db]);
 
   const filteredRows = useMemo(() => {
     const q = filterText.trim().toUpperCase();
@@ -231,17 +287,18 @@ export function CalculatorView({
     setErrorMsg('');
     setStatusMsg('');
     setResetNew(null);
-    const match = db.records.find((r) => r.date === nextDate);
+    const match = tankRecords.find((r) => r.date === nextDate);
+    setRollover(Boolean(match?.meterRollover));
     if (match) {
       setTodayMeterRaw(String(match.todayMeter));
       setRows(
         match.entries.length > 0
           ? renumber(match.entries.map((e) => ({ ...e, note: e.note ?? '' })))
-          : buildInitialRows(db, nextDate)
+          : buildInitialRows(db, nextDate, activeTank.id)
       );
     } else {
       setTodayMeterRaw('');
-      setRows(buildInitialRows(db, nextDate));
+      setRows(buildInitialRows(db, nextDate, activeTank.id));
     }
   };
 
@@ -515,6 +572,7 @@ export function CalculatorView({
       todayMeterRaw,
       autoPrev,
       resetNew,
+      rollover,
       rows: rowsToSave,
       isLocked: Boolean(existingRec?.locked),
       isBoss: user.role === 'boss',
@@ -525,7 +583,9 @@ export function CalculatorView({
       return;
     }
 
-    const disp = computeDispensed(validation.todayMeter, validation.startMeter);
+    const usedRollover =
+      rollover && resetNew === null && validation.todayMeter < validation.startMeter;
+    const disp = computeDispensed(validation.todayMeter, validation.startMeter, usedRollover);
     const sheetSum = computeVehicleSum(rowsToSave);
     const sheetDups = detectDuplicateVehicles(rowsToSave);
     const sheetMissing = findMissingVehicles(db.fleet, rowsToSave);
@@ -550,10 +610,12 @@ export function CalculatorView({
 
     const rec: DayRec = {
       date,
+      tankId: activeTank.id,
       receiptId,
       prevMeter: validation.startMeter,
       todayMeter: validation.todayMeter,
       dispensed: disp,
+      meterRollover: usedRollover,
       entries: normalizedRows,
       vehSum: sheetSum,
       fueledCount: normalizedRows.filter((x) => x.liters > 0).length,
@@ -567,13 +629,13 @@ export function CalculatorView({
       locked: existingRec?.locked,
     };
 
-    const newestExistingDate = db.records[0]?.date ?? '';
+    const newestExistingDate = [...tankRecords].sort((a, b) => b.date.localeCompare(a.date))[0]?.date ?? '';
     const isLatestDate = date >= newestExistingDate;
     onSaveDayRecord(rec, isLatestDate);
     setRows(normalizedRows);
     setResetNew(null);
     setSavedReceipt(rec);
-    setStatusMsg(`Saved ${formatDisplayDate(date)} (${normalizedRows.length} vehicles).`);
+    setStatusMsg(`Saved ${activeTank.name} · ${formatDisplayDate(date)} (${normalizedRows.length} vehicles).`);
   };
 
   return (
@@ -608,7 +670,18 @@ export function CalculatorView({
         </label>
       </div>
 
-      {/* 2. Three Meter Reading Cards (Previous TOTAL | Today's TOTAL | Total Dispensed) */}
+      {/* Per-Tank Switcher Buttons */}
+      {onSelectTank && (
+        <TankSwitcherBar
+          tanks={tanks}
+          selectedTankId={activeTank.id}
+          onSelectTank={onSelectTank}
+          unit={db.unit}
+          onManageTanks={onManageTanks}
+        />
+      )}
+
+      {/* 2. Three 6-Digit Meter Reading Cards */}
       <section className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3">
         {/* Previous TOTAL */}
         <div className="relative overflow-hidden rounded-2xl border border-blue-400/50 bg-gradient-to-b from-[#0C2756] to-[#071836] px-2.5 py-2.5 shadow-[0_6px_20px_rgba(0,0,0,0.28)] sm:px-3.5 sm:py-3">
@@ -633,12 +706,12 @@ export function CalculatorView({
                 htmlFor="calc-prev-meter"
                 className="block pr-5 text-[10px] font-medium text-blue-100/80 whitespace-nowrap sm:text-[11px]"
               >
-                {resetNew !== null ? 'Reset Start' : 'Previous TOTAL'}
+                {resetNew !== null ? 'Reset Start' : 'Previous 6-Digit Meter'}
               </label>
               <input
                 id="calc-prev-meter"
                 readOnly
-                value={startMeter.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                value={formatSixDigitMeter(startMeter)}
                 className="mt-0.5 w-full bg-transparent font-mono text-[15px] font-extrabold tabular-nums text-white focus:outline-none sm:text-2xl"
               />
             </div>
@@ -656,14 +729,14 @@ export function CalculatorView({
                 htmlFor="calc-today-meter"
                 className="block text-[10px] font-semibold text-cyan-200 whitespace-nowrap sm:text-[11px]"
               >
-                Today&apos;s TOTAL *
+                Today&apos;s 6-Digit Meter *
               </label>
               <input
                 id="calc-today-meter"
                 type="number"
                 step="0.1"
                 inputMode="decimal"
-                placeholder="Enter meter"
+                placeholder="e.g. 154639"
                 value={todayMeterRaw}
                 onChange={(e) => setTodayMeterRaw(e.target.value)}
                 className="mt-0.5 w-full bg-transparent font-mono text-[15px] font-extrabold tabular-nums text-white placeholder:text-xs placeholder:font-medium placeholder:text-cyan-200/45 focus:outline-none sm:text-2xl sm:placeholder:text-sm"
@@ -680,7 +753,7 @@ export function CalculatorView({
             </div>
             <div className="min-w-0">
               <div className="text-[11px] font-semibold text-emerald-100/90 whitespace-nowrap">
-                Total Dispensed
+                Dispensed · {activeTank.name}
               </div>
               <div className="mt-0.5 font-mono text-xl font-extrabold tabular-nums text-[#84FF52] sm:text-2xl">
                 {liveDisp.toLocaleString(undefined, {
@@ -693,6 +766,27 @@ export function CalculatorView({
           </div>
         </div>
       </section>
+
+      {(isLowerThanStart || rollover) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-amber-500/12 px-3.5 py-2 text-xs text-amber-100">
+          <span>
+            {rollover
+              ? `6-digit rollover ON: meter wrapped past 999999 (${formatSixDigitMeter(startMeter)} → ${formatSixDigitMeter(Number(todayMeterRaw) || 0)} = ${liveDisp} ${abbr}).`
+              : `Today's reading is lower than ${formatSixDigitMeter(startMeter)}. If the 6-digit meter passed 999999, enable Rollover.`}
+          </span>
+          <button
+            type="button"
+            onClick={() => setRollover((v) => !v)}
+            className={`shrink-0 rounded-lg px-3 py-1 text-[11px] font-bold ${
+              rollover
+                ? 'bg-emerald-500 text-slate-950'
+                : 'border border-amber-300/60 bg-amber-400/20 text-amber-100 hover:bg-amber-400/30'
+            }`}
+          >
+            {rollover ? 'Rollover ON' : 'Enable Rollover'}
+          </button>
+        </div>
+      )}
 
       {/* 3. Large Blue Excel-Style Multi-Vehicle Spreadsheet Table */}
       <section className="overflow-hidden rounded-2xl border border-blue-400/45 bg-[#06152F] shadow-[0_10px_32px_rgba(0,0,0,0.4)]">
@@ -1139,19 +1233,21 @@ export function CalculatorView({
             className={`mt-3 flex items-center justify-between rounded-xl px-3 py-2 font-mono text-sm font-extrabold tabular-nums ${
               Math.abs(liveDiff) < 0.01
                 ? 'border border-emerald-400/55 bg-emerald-600/30 text-emerald-200'
-                : 'border border-rose-400/60 bg-rose-700/45 text-rose-100'
+                : liveDiff > 0
+                ? 'border border-rose-400/60 bg-rose-700/45 text-rose-100'
+                : 'border border-amber-400/60 bg-amber-700/45 text-amber-100'
             }`}
           >
             <span className="flex items-center gap-1.5 font-sans text-xs font-bold">
               {Math.abs(liveDiff) < 0.01 ? (
                 <CheckCircle2 className="h-4 w-4 text-emerald-300" aria-hidden="true" />
               ) : (
-                <AlertCircle className="h-4 w-4 text-rose-300" aria-hidden="true" />
+                <AlertCircle className="h-4 w-4" aria-hidden="true" />
               )}
-              Difference
+              {Math.abs(liveDiff) < 0.01 ? 'Matched' : liveDiff > 0 ? 'Shortage' : 'Over Entry'}
             </span>
             <span>
-              : {liveDiff.toLocaleString()} {abbr}
+              : {Math.abs(liveDiff).toLocaleString()} {abbr}
             </span>
           </div>
         </div>
@@ -1160,7 +1256,7 @@ export function CalculatorView({
         <div className="overflow-hidden rounded-2xl border border-emerald-400/55 bg-gradient-to-b from-[#0A3429] to-[#062019] p-4 shadow-[0_8px_24px_rgba(16,185,129,0.16)]">
           <h2 className="mb-3 flex items-center gap-2 font-display text-sm font-extrabold text-white">
             <Fuel className="h-4 w-4 text-[#84FF52]" aria-hidden="true" />
-            Tank Balance
+            {activeTank.name} Balance
           </h2>
 
           <div className="space-y-1.5 font-mono text-xs tabular-nums">
@@ -1171,11 +1267,19 @@ export function CalculatorView({
               </span>
             </div>
             <div className="flex items-center justify-between text-emerald-50/90">
-              <span className="font-sans">+ New Refill</span>
+              <span className="font-sans">+ Verified Refill</span>
               <span className="font-bold text-white">
                 : {dayRefill.toLocaleString()} {abbr}
               </span>
             </div>
+            {dayPendingRefill > 0 && (
+              <div className="flex items-center justify-between text-amber-300">
+                <span className="font-sans">Pending Verify</span>
+                <span className="font-bold">
+                  : {dayPendingRefill.toLocaleString()} {abbr}
+                </span>
+              </div>
+            )}
             <div className="flex items-center justify-between text-emerald-50/90">
               <span className="font-sans">- Meter Dispensed</span>
               <span className="font-bold text-white">
@@ -1190,6 +1294,9 @@ export function CalculatorView({
               : {liveClose.toLocaleString()} {abbr}
             </span>
           </div>
+          <p className="mt-1 font-mono text-[10px] text-emerald-200/75 tabular-nums">
+            Capacity: {activeTank.capacity.toLocaleString()} {abbr}
+          </p>
         </div>
 
         {/* Large Calculate & Save Button */}
@@ -1311,6 +1418,15 @@ export function CalculatorView({
               </div>
 
               <p className="font-medium text-blue-100">{savedReceipt.summary}</p>
+
+              <OfficeReportCard
+                db={db}
+                date={savedReceipt.date}
+                defaultTankId={savedReceipt.tankId ?? activeTank.id}
+                defaultLang="bn"
+                defaultIncludeVehicles
+                title="WhatsApp Report Message (EN / বাংলা)"
+              />
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-blue-400/30 bg-[#06142C] px-5 py-3">

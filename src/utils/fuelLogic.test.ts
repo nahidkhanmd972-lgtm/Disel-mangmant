@@ -9,16 +9,23 @@ import {
   computeClosingTank,
   computeDispensed,
   computeMonthlyTotal,
+  computePercentOfCapacity,
   computeVehicleSum,
   detectDuplicateVehicles,
+  detectFuelAlerts,
+  ensureDbTanks,
   findMissingVehicles,
   formatCsvCell,
   formatDisplayDate,
   formatDisplayTime,
+  formatOfficeReportText,
+  formatSixDigitMeter,
   getEffectiveTankCapacity,
+  getRecordDocId,
   getTankDaySummary,
   getTankStatus,
   INITIAL_DB,
+  makeTankSlug,
   normalizeImportedDB,
   parseSpreadsheetPaste,
   recalculateTankState,
@@ -406,3 +413,172 @@ test('buildSheetCsv outputs spreadsheet header, rows, and formula-safe summary',
   assert.match(csv, /Sheet Total,250/);
   assert.match(csv, /Difference,0/);
 });
+
+test('6-digit meter formatting, rollover calculation, and validation', () => {
+  assert.equal(formatSixDigitMeter(4500), '004500');
+  assert.equal(formatSixDigitMeter(153720), '153720');
+  assert.equal(formatSixDigitMeter(16367.6), '016367.6');
+
+  // 999850 -> 000120 rollover = 270 L
+  assert.equal(computeDispensed(120, 999850, true), 270);
+  assert.equal(
+    validateDaySubmission({
+      todayMeterRaw: '120',
+      autoPrev: 999850,
+      resetNew: null,
+      rollover: true,
+      rows: ROWS,
+      isLocked: false,
+      isBoss: true,
+    }).ok,
+    true
+  );
+  assert.equal(
+    validateDaySubmission({
+      todayMeterRaw: '120',
+      autoPrev: 999850,
+      resetNew: null,
+      rollover: false,
+      rows: ROWS,
+      isLocked: false,
+      isBoss: true,
+    }).ok,
+    false
+  );
+});
+
+test('multi-tank recalculation separates balances and holds pending refills until verified', () => {
+  assert.equal(getRecordDocId('tank-1', '2026-12-31'), '2026-12-31');
+  assert.equal(getRecordDocId(undefined, '2026-12-31'), '2026-12-31');
+  assert.equal(getRecordDocId('tank-2', '2026-12-31'), 'tank-2_2026-12-31');
+  assert.match(makeTankSlug('Site B', ['tank-1']), /^tank-2-site-b$/);
+
+  const multiDb = recalculateTankState({
+    ...INITIAL_DB,
+    tanks: [
+      { id: 'tank-1', name: 'Tank 1', capacity: 20000, openingTankSeed: 5000, meterTotal: 153720, tankBalance: 5000 },
+      { id: 'tank-2', name: 'Tank 2', capacity: 15000, openingTankSeed: 2000, meterTotal: 10000, tankBalance: 2000 },
+    ],
+    refills: [
+      { id: 'rf-1', tankId: 'tank-1', date: '2026-12-30', qty: 12000, supplier: 'Petronas', verified: true },
+      { id: 'rf-2', tankId: 'tank-2', date: '2026-12-30', qty: 8000, supplier: 'Shell', verified: false },
+    ],
+    records: [
+      {
+        date: '2026-12-30',
+        tankId: 'tank-1',
+        receiptId: 'NFM-1',
+        prevMeter: 153720,
+        todayMeter: 154640,
+        dispensed: 920,
+        entries: [{ id: 'a', serial: 1, vehicle: 'EX 219', type: 'Excavator', liters: 900, time: '08:00' }],
+        vehSum: 900,
+        fueledCount: 1,
+        missing: [],
+        dups: [],
+        openTank: 0,
+        refill: 0,
+        closeTank: 0,
+        diff: 20,
+        summary: '',
+      },
+      {
+        date: '2026-12-30',
+        tankId: 'tank-2',
+        receiptId: 'NFM-2',
+        prevMeter: 10000,
+        todayMeter: 10400,
+        dispensed: 400,
+        entries: [{ id: 'b', serial: 1, vehicle: 'DT 104', type: 'Dump Truck', liters: 450, time: '09:00' }],
+        vehSum: 450,
+        fueledCount: 1,
+        missing: [],
+        dups: [],
+        openTank: 0,
+        refill: 0,
+        closeTank: 0,
+        diff: -50,
+        summary: '',
+      },
+    ],
+  });
+
+  const tanks = ensureDbTanks(multiDb);
+  // Tank 1: 5000 + 12000 (verified) - 920 = 16080
+  assert.equal(tanks[0].tankBalance, 16080);
+  assert.equal(tanks[0].meterTotal, 154640);
+  // Tank 2: 2000 + 0 (pending excluded!) - 400 = 1600
+  assert.equal(tanks[1].tankBalance, 1600);
+  assert.equal(tanks[1].meterTotal, 10400);
+  // Aggregate balance mirrored cleanly
+  assert.equal(multiDb.tankBalance, 17680);
+
+  const tank2Day = getTankDaySummary(multiDb, '2026-12-30', 'tank-2');
+  assert.equal(tank2Day.newRefill, 0);
+  assert.equal(tank2Day.pendingRefill, 8000);
+  assert.equal(tank2Day.closingBalance, 1600);
+
+  // Verify refill -> balance jumps immediately by 8000
+  const afterVerify = recalculateTankState({
+    ...multiDb,
+    refills: multiDb.refills.map((r) => (r.id === 'rf-2' ? { ...r, verified: true } : r)),
+  });
+  assert.equal(ensureDbTanks(afterVerify)[1].tankBalance, 9600);
+
+  // Alerts detect shortage (Tank 1), over (Tank 2), pending refill (Tank 2), and low stock (Tank 2)
+  const alerts = detectFuelAlerts(multiDb, '2026-12-30');
+  assert.ok(alerts.some((a) => a.code === 'shortage' && a.tankId === 'tank-1'));
+  assert.ok(alerts.some((a) => a.code === 'over' && a.tankId === 'tank-2'));
+  assert.ok(alerts.some((a) => a.code === 'pending_refill' && a.tankId === 'tank-2'));
+  assert.ok(alerts.some((a) => a.code === 'low_stock' && a.tankId === 'tank-2'));
+
+  // Bilingual EN / BN Office Reports
+  const enReport = formatOfficeReportText({
+    company: 'Nahid Site',
+    date: '2026-12-30',
+    lang: 'en',
+    db: multiDb,
+    tankId: 'all',
+  });
+  assert.match(enReport, /Previous Meter: 153720/);
+  assert.match(enReport, /Today's Meter: 154640/);
+  assert.match(enReport, /Short 20 L/);
+  assert.match(enReport, /Pending Refill \(Unverified\): 8,000 L/);
+  assert.match(enReport, /Combined Total \(2 Tanks\)/);
+
+  const bnReport = formatOfficeReportText({
+    company: 'Nahid Site',
+    date: '2026-12-30',
+    lang: 'bn',
+    db: multiDb,
+    tankId: 'tank-1',
+  });
+  assert.match(bnReport, /গতকালের মিটার: 153720/);
+  assert.match(bnReport, /আজকের মিটার: 154640/);
+  assert.match(bnReport, /শর্ট 20 L/);
+  assert.match(bnReport, /নতুন তেল জমা \(Verified\): \+12,000 L/);
+});
+
+test('unset capacity stays 0, suppresses false alerts, and computes exact % progression', () => {
+  assert.equal(INITIAL_DB.tankCapacity, 0);
+  assert.equal(INITIAL_DB.tankBalance, 0);
+  assert.equal(computePercentOfCapacity(1200, 12000), 10);
+  assert.equal(computePercentOfCapacity(3000, 12000), 25);
+  assert.equal(computePercentOfCapacity(10800, 12000), 90);
+  assert.equal(computePercentOfCapacity(500, 0), 0);
+
+  const unsetStatus = getTankStatus(0, 0);
+  assert.equal(unsetStatus.label, 'Set Capacity');
+  assert.equal(unsetStatus.percent, 0);
+
+  const dbUnset = {
+    ...INITIAL_DB,
+    tanks: [{ id: 'tank-1', name: 'Tank 1', capacity: 0, openingTankSeed: 5000, meterTotal: 0, tankBalance: 5000 }],
+    tankBalance: 5000,
+    openingTankSeed: 5000,
+  };
+  const alerts = detectFuelAlerts(dbUnset, '2026-12-30');
+  assert.equal(alerts.some((a) => a.code === 'over_capacity'), false);
+  assert.equal(alerts.some((a) => a.code === 'low_stock'), false);
+});
+
