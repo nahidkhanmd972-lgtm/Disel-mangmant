@@ -544,6 +544,7 @@ export function TankReceiptView({
       {/* Hero Tank Gauge Card for Active Tank */}
       <div className="no-print">
         <TankVisualCard
+          key={activeTank.id}
           balance={daySummary.closingBalance}
           capacity={tankCapacity}
           openingBalance={daySummary.openingBalance}

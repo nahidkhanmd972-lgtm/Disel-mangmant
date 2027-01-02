@@ -63,6 +63,7 @@ interface CalculatorViewProps {
   saveLabel: string;
   onAddFleet: (vehicleNo: string, type: string) => void;
   onSaveDayRecord: (record: DayRec, isLatestDate: boolean) => void;
+  onUpdateTankMeter?: (meterTotal: number, tankId?: string) => void;
   onSelectTank?: (tankId: string) => void;
   onManageTanks?: () => void;
   onOpenTank?: () => void;
@@ -129,6 +130,7 @@ export function CalculatorView({
   saveLabel,
   onAddFleet,
   onSaveDayRecord,
+  onUpdateTankMeter,
   onSelectTank,
   onManageTanks,
   onOpenTank,
@@ -744,14 +746,15 @@ export function CalculatorView({
           <button
             type="button"
             onClick={() => {
-              setResetInput(String(resetNew ?? 0));
+              setResetInput(String(startMeter));
               setResetModalOpen(true);
             }}
-            aria-label="Reset previous meter"
-            title="Reset meter"
-            className="absolute right-1.5 top-1.5 rounded-lg p-1 text-blue-200/75 hover:bg-white/10 hover:text-amber-300"
+            aria-label="Edit previous meter"
+            title="Edit previous / starting meter"
+            className="absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-lg bg-white/10 px-2 py-0.5 text-[10px] font-bold text-amber-300 hover:bg-white/20"
           >
-            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
+            Edit
           </button>
           <div className="flex items-center gap-2 min-w-0 sm:gap-2.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 ring-1 ring-amber-400/30 sm:h-10 sm:w-10 sm:rounded-xl">
@@ -760,16 +763,29 @@ export function CalculatorView({
             <div className="min-w-0 flex-1">
               <label
                 htmlFor="calc-prev-meter"
-                className="block pr-5 text-[10px] font-medium text-blue-100/80 whitespace-nowrap sm:text-[11px]"
+                className="block pr-12 text-[10px] font-medium text-blue-100/80 whitespace-nowrap sm:text-[11px]"
               >
-                {resetNew !== null ? 'Reset Start' : 'Previous 6-Digit Meter'}
+                {resetNew !== null ? 'Edited Start' : 'Previous 6-Digit Meter'}
               </label>
               <input
                 id="calc-prev-meter"
                 readOnly
+                onClick={() => {
+                  setResetInput(String(startMeter));
+                  setResetModalOpen(true);
+                }}
                 value={formatSixDigitMeter(startMeter)}
-                className="mt-0.5 w-full bg-transparent font-mono text-[15px] font-extrabold tabular-nums text-white focus:outline-none sm:text-2xl"
+                className="mt-0.5 w-full cursor-pointer bg-transparent font-mono text-[15px] font-extrabold tabular-nums text-white focus:outline-none sm:text-2xl"
               />
+              <div className="mt-0.5 truncate text-[10px] font-medium text-sky-200/75">
+                {resetNew !== null
+                  ? 'Custom start (saved for today)'
+                  : prevRec
+                  ? `Auto from ${formatDisplayDate(prevRec.date)}`
+                  : existingRec
+                  ? 'Saved starting meter'
+                  : 'Tap Edit to set yesterday’s meter'}
+              </div>
             </div>
           </div>
         </div>
@@ -1642,7 +1658,7 @@ export function CalculatorView({
         </div>
       )}
 
-      {/* Reset Meter Modal */}
+      {/* Edit / Reset Previous Meter Modal */}
       {resetModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs">
           <div
@@ -1653,19 +1669,29 @@ export function CalculatorView({
           >
             <div>
               <h2 id="meter-reset-title" className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Reset Meter Reading
+                Set Previous / Starting Meter
               </h2>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Enter the new start reading after pump maintenance.
+              <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                Enter yesterday&apos;s closing 6-digit meter reading. After you save today&apos;s entry, tomorrow&apos;s Previous Meter updates automatically.
               </p>
             </div>
-            <input
-              type="number"
-              aria-label="New start meter reading"
-              value={resetInput}
-              onChange={(e) => setResetInput(e.target.value)}
-              className="field font-mono"
-            />
+            <div>
+              <input
+                type="number"
+                min={0}
+                step="any"
+                inputMode="decimal"
+                aria-label="Previous or starting meter reading"
+                value={resetInput}
+                onChange={(e) => setResetInput(e.target.value)}
+                className="field font-mono text-base font-bold tabular-nums"
+              />
+              {resetInput.trim() !== '' && Number.isFinite(Number(resetInput)) && Number(resetInput) >= 0 && (
+                <p className="mt-1.5 font-mono text-[11px] font-semibold text-sky-600 dark:text-sky-300">
+                  6-digit display: {formatSixDigitMeter(Number(resetInput))}
+                </p>
+              )}
+            </div>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -1677,13 +1703,21 @@ export function CalculatorView({
               <button
                 type="button"
                 onClick={() => {
-                  const next = Number(resetInput);
-                  setResetNew(Number.isFinite(next) && next >= 0 ? next : 0);
+                  const parsed = Number(resetInput);
+                  const next = Number.isFinite(parsed) && parsed >= 0 ? round2(parsed) : 0;
+                  if (!prevRec && !existingRec && onUpdateTankMeter) {
+                    onUpdateTankMeter(next, activeTank.id);
+                    setResetNew(null);
+                    setStatusMsg(`Saved starting meter ${formatSixDigitMeter(next)} for ${activeTank.name}.`);
+                  } else {
+                    setResetNew(next);
+                    setStatusMsg(`Previous meter set to ${formatSixDigitMeter(next)} for ${formatDisplayDate(date)}.`);
+                  }
                   setResetModalOpen(false);
                 }}
                 className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400"
               >
-                Confirm Reset
+                Save Meter
               </button>
             </div>
           </div>

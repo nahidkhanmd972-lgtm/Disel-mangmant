@@ -109,6 +109,18 @@ export function TankVisualCard({
   const liquidY = windowBottom - fillHeight;
   const remainingCap = capacitySet ? Math.max(0, Math.round((capacity - balance) * 100) / 100) : 0;
 
+  const parsedCapPreview = Number(capInput);
+  const hasValidCapPreview = capInput.trim() !== '' && Number.isFinite(parsedCapPreview) && parsedCapPreview >= 100;
+  const capPreviewPct = hasValidCapPreview
+    ? computePercentOfCapacity(Math.max(0, balance), parsedCapPreview)
+    : 0;
+
+  const parsedBalPreview = Number(balInput);
+  const hasValidBalPreview = balInput.trim() !== '' && Number.isFinite(parsedBalPreview) && parsedBalPreview >= 0;
+  const balPreviewPct = hasValidBalPreview && capacitySet
+    ? computePercentOfCapacity(Math.max(0, parsedBalPreview), capacity)
+    : 0;
+
   const handleSaveCapacity = () => {
     setCapError('');
     const parsed = Number(capInput);
@@ -333,6 +345,12 @@ export function TankVisualCard({
                   <X className="h-4 w-4" aria-hidden="true" />
                 </button>
               </div>
+              {hasValidBalPreview && (
+                <p className="font-mono text-[11px] font-semibold tabular-nums text-sky-600 dark:text-sky-300">
+                  = {parsedBalPreview.toLocaleString('en-US')} {unitAbbrLabel}
+                  {capacitySet ? ` · ${balPreviewPct}% of ${capacity.toLocaleString('en-US')} ${unitAbbrLabel}` : ''}
+                </p>
+              )}
               {balError && <p className="text-[11px] text-rose-500">{balError}</p>}
             </div>
           ) : (
@@ -502,6 +520,12 @@ export function TankVisualCard({
                 </button>
               )}
             </div>
+            {hasValidCapPreview && (
+              <p className="font-mono text-[11px] font-semibold tabular-nums text-sky-700 dark:text-sky-300">
+                = {parsedCapPreview.toLocaleString('en-US')} {unitAbbrLabel}
+                {balance > 0 ? ` · ${balance.toLocaleString('en-US')} ${unitAbbrLabel} = ${capPreviewPct}% full` : ''}
+              </p>
+            )}
             {capError && <p className="text-[11px] text-rose-500">{capError}</p>}
           </div>
         ) : (

@@ -568,6 +568,19 @@ export default function App() {
     scheduleSettingsSync(fbUser, nextDb);
   };
 
+  const handleUpdateTankMeter = (meterTotal: number, tankId?: string) => {
+    const targetId = normalizeTankId(tankId || getActiveTank(dbRef.current).id);
+    const nextTanks = ensureDbTanks(dbRef.current).map((t) =>
+      t.id === targetId ? { ...t, meterTotal: Math.max(0, round2(meterTotal)) } : t
+    );
+    const nextDb = recalculateTankState({
+      ...dbRef.current,
+      tanks: nextTanks,
+    });
+    commitDb(nextDb);
+    scheduleSettingsSync(fbUser, nextDb);
+  };
+
   const handleUpdateTankBalance = (
     targetBalance: number,
     tankId?: string
@@ -794,6 +807,7 @@ export default function App() {
             saveLabel={t.save}
             onAddFleet={handleAddFleet}
             onSaveDayRecord={handleSaveDayRecord}
+            onUpdateTankMeter={handleUpdateTankMeter}
             onSelectTank={handleSelectTank}
             onManageTanks={() => setTab('set')}
             onOpenTank={() => setTab('tank')}
