@@ -15,6 +15,8 @@ interface TankVisualCardProps {
   statusSubtitle: string;
   onUpdateCapacity: (nextCapacity: number) => void;
   onUpdateBalance?: (nextBalance: number) => { appliedBalance: number; clamped: boolean } | void;
+  daysLeft?: number | null;
+  avgDailyUsage?: number;
 }
 
 const LIQUID_TONE: Record<
@@ -57,6 +59,8 @@ export function TankVisualCard({
   statusSubtitle,
   onUpdateCapacity,
   onUpdateBalance,
+  daysLeft = null,
+  avgDailyUsage = 0,
 }: TankVisualCardProps) {
   const uid = useId().replace(/:/g, '');
   const clipId = `diesel-tank-clip-${uid}`;
@@ -84,11 +88,12 @@ export function TankVisualCard({
         text: 'text-slate-700 dark:text-slate-300',
       }
     : overCapacity
-    ? LIQUID_TONE.critical
+    ? LIQUID_TONE.normal
     : LIQUID_TONE[level];
 
-  const exactPct = capacitySet ? computePercentOfCapacity(Math.max(0, balance), capacity) : 0;
-  const clampedPct = Math.max(0, Math.min(100, exactPct));
+  // Always cap displayed tank percentage cleanly at 0%–100% (never 200% or 300%).
+  const displayPct = capacitySet ? computePercentOfCapacity(Math.max(0, balance), capacity) : 0;
+  const clampedPct = Math.max(0, Math.min(100, displayPct));
   const openPct =
     capacitySet && openingBalance !== undefined
       ? computePercentOfCapacity(Math.max(0, openingBalance), capacity)
@@ -146,7 +151,7 @@ export function TankVisualCard({
             viewBox="0 0 132 152"
             className="h-full w-full drop-shadow-[0_8px_18px_rgba(15,23,42,0.28)]"
             role="img"
-            aria-label={capacitySet ? `Fuel level ${exactPct}%` : 'Tank capacity not set'}
+            aria-label={capacitySet ? `Fuel level ${clampedPct}%` : 'Tank capacity not set'}
           >
             <defs>
               <linearGradient id={metalGradId} x1="0" y1="0" x2="1" y2="0">
@@ -259,7 +264,7 @@ export function TankVisualCard({
               fontWeight="800"
               fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
             >
-              {capacitySet ? `${exactPct}%` : 'SETUP'}
+              {capacitySet ? `${clampedPct}%` : 'SETUP'}
             </text>
             <text
               x="58"
@@ -270,7 +275,7 @@ export function TankVisualCard({
               fontWeight="700"
               letterSpacing="0.8"
             >
-              {!capacitySet ? 'CAP' : overCapacity ? 'OVER' : 'FULL'}
+              {!capacitySet ? 'CAP' : 'FULL'}
             </text>
 
             <g fill="#94A3B8" fontSize="8" fontWeight="700" fontFamily="ui-monospace, monospace">
@@ -359,12 +364,14 @@ export function TankVisualCard({
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span data-testid="tank-status-label" className={`font-bold ${tone.badge}`}>
-              {!capacitySet ? 'Set Capacity' : overCapacity ? 'Over Capacity' : statusLabel}
+              {!capacitySet ? 'Set Capacity' : overCapacity ? 'Full (100%)' : statusLabel}
             </span>
             <span className="text-slate-400" aria-hidden="true">·</span>
             <span className="text-slate-500 dark:text-slate-400">
               {capacitySet
-                ? `${exactPct}% of ${capacity.toLocaleString()} ${unitAbbrLabel}`
+                ? overCapacity
+                  ? `100% Full · Saved capacity: ${capacity.toLocaleString()} ${unitAbbrLabel}`
+                  : `${clampedPct}% of ${capacity.toLocaleString()} ${unitAbbrLabel}`
                 : statusSubtitle}
             </span>
           </div>
@@ -374,7 +381,7 @@ export function TankVisualCard({
             <div className="flex flex-wrap items-center gap-3 pt-0.5 font-mono text-xs tabular-nums">
               {openPct !== null && (
                 <span className="text-slate-500 dark:text-slate-400">
-                  {openPct}% → <strong className="text-slate-900 dark:text-white">{exactPct}%</strong>
+                  {openPct}% → <strong className="text-slate-900 dark:text-white">{clampedPct}%</strong>
                 </span>
               )}
               {refillToday > 0 && (
@@ -393,10 +400,24 @@ export function TankVisualCard({
           )}
 
           {overCapacity && (
-            <p className="flex items-center gap-1.5 text-xs font-semibold text-rose-600 dark:text-rose-300">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              Balance exceeds capacity ({capacity.toLocaleString()} {unitAbbrLabel}). Tap Edit Balance or Capacity to adjust.
-            </p>
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/30 bg-sky-500/8 px-3 py-2 text-xs text-slate-700 dark:text-sky-100">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-sky-500" aria-hidden="true" />
+              <span>
+                You have {balance.toLocaleString()} {unitAbbrLabel}, above saved capacity ({capacity.toLocaleString()} {unitAbbrLabel}).
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = Math.max(100, Math.round(balance * 100) / 100);
+                  onUpdateCapacity(target);
+                  setCapInput(String(target));
+                  setEditingCap(false);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-sky-500 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-sky-400"
+              >
+                Set Capacity to {Math.round(balance).toLocaleString()} {unitAbbrLabel}
+              </button>
+            </div>
           )}
           {balNotice && (
             <p className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
@@ -423,6 +444,15 @@ export function TankVisualCard({
           <span className="text-slate-500 dark:text-slate-400">Empty space</span>
           <strong className="font-mono font-bold tabular-nums text-slate-800 dark:text-slate-200">
             {capacitySet ? `${remainingCap.toLocaleString()} ${unitAbbrLabel}` : '—'}
+          </strong>
+        </div>
+
+        <div className="flex items-center justify-between text-xs">
+          <span className="text-slate-500 dark:text-slate-400">Est. days left</span>
+          <strong className="font-mono font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+            {daysLeft !== null
+              ? `~${daysLeft} day${daysLeft === 1 ? '' : 's'}${avgDailyUsage > 0 ? ` (${Math.round(avgDailyUsage)}/d)` : ''}`
+              : '—'}
           </strong>
         </div>
 

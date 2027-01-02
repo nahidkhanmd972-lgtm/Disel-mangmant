@@ -17,12 +17,14 @@ import {
   Grid,
   Hourglass,
   Layers,
+  Loader2,
   Pencil,
   Plus,
   Printer,
   RotateCcw,
   Search,
   Share2,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -165,6 +167,10 @@ export function CalculatorView({
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [pasteMode, setPasteMode] = useState<'replace' | 'append'>('replace');
+  const [aiEntryOpen, setAiEntryOpen] = useState(false);
+  const [aiEntryText, setAiEntryText] = useState('');
+  const [aiEntryLoading, setAiEntryLoading] = useState(false);
+  const [aiEntryError, setAiEntryError] = useState('');
   const [savedReceipt, setSavedReceipt] = useState<DayRec | null>(null);
   const [copiedReceipt, setCopiedReceipt] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
@@ -473,6 +479,56 @@ export function CalculatorView({
           ])
     );
     setStatusMsg(`Loaded ${parsed.length} vehicle rows into the spreadsheet.`);
+  };
+
+  const handleAiQuickEntry = async () => {
+    const raw = aiEntryText.trim();
+    if (!raw || aiEntryLoading) return;
+    setAiEntryError('');
+    setAiEntryLoading(true);
+    try {
+      const response = await fetch('/api/fuel-ai/parse-text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: raw,
+          unit: db.unit,
+          fleet: db.fleet.slice(0, 80),
+        }),
+      });
+      const data = (await response.json()) as {
+        todayMeter?: number | null;
+        entries?: Array<{ vehicle: string; type: string; liters: number; note?: string }>;
+        error?: string;
+      };
+      if (!response.ok || !Array.isArray(data.entries)) {
+        setAiEntryError(data.error || 'Nahid AI could not read those entries.');
+        return;
+      }
+      if (data.entries.length === 0 && data.todayMeter == null) {
+        setAiEntryError('No vehicle liters or meter reading found. Try: EX 301 120, DT 104 85');
+        return;
+      }
+      if (typeof data.todayMeter === 'number' && data.todayMeter >= 0) {
+        setTodayMeterRaw(String(data.todayMeter));
+      }
+      if (data.entries.length > 0) {
+        const mapped = data.entries.map((e) => ({
+          vehicle: e.vehicle,
+          type: fleetTypeMap.get(e.vehicle.trim().toUpperCase()) || e.type || 'Machine',
+          liters: e.liters,
+          time: '08:00',
+          note: e.note ?? '',
+        }));
+        applyParsedRows(mapped, 'append');
+      }
+      setAiEntryText('');
+      setAiEntryOpen(false);
+    } catch {
+      setAiEntryError('Could not reach Nahid AI right now.');
+    } finally {
+      setAiEntryLoading(false);
+    }
   };
 
   const handleCellKeyDown = (
@@ -1118,6 +1174,17 @@ export function CalculatorView({
         )}
         <button
           type="button"
+          onClick={() => {
+            setAiEntryError('');
+            setAiEntryOpen(true);
+          }}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-sky-400/50 bg-sky-500/20 px-2.5 font-bold text-sky-100 hover:bg-sky-500/35"
+        >
+          <Sparkles className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
+          AI Quick Entry
+        </button>
+        <button
+          type="button"
           onClick={handleLoadAllFleet}
           className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-blue-400/25 bg-[#0A1E42] px-2.5 font-semibold text-blue-100 hover:border-sky-400"
         >
@@ -1617,6 +1684,79 @@ export function CalculatorView({
                 className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400"
               >
                 Confirm Reset
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Nahid AI Quick Text / Voice Entry Modal */}
+      {aiEntryOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ai-quick-entry-title"
+            className="panel w-full max-w-md space-y-4 p-5"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2
+                  id="ai-quick-entry-title"
+                  className="flex items-center gap-2 font-display text-base font-bold text-slate-900 dark:text-white"
+                >
+                  <Sparkles className="h-4.5 w-4.5 text-sky-500" aria-hidden="true" />
+                  Nahid AI Quick Entry
+                </h2>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Type or use your phone mic in বাংলা or English — Nahid AI adds the rows automatically.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close AI Quick Entry"
+                onClick={() => setAiEntryOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <textarea
+              rows={4}
+              value={aiEntryText}
+              onChange={(e) => setAiEntryText(e.target.value)}
+              placeholder={'EX 301 120 liter, DT 104 85, meter 154600\nঅথবা: আজকে EX 301 নিছে ১২০ লিটার, WL 208 ৯০ লিটার'}
+              aria-label="Quick fuel entries in Bengali or English"
+              className="field resize-none text-xs leading-relaxed"
+            />
+
+            {aiEntryError && (
+              <p role="alert" className="rounded-xl bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-600 dark:text-rose-300">
+                {aiEntryError}
+              </p>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAiEntryOpen(false)}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 dark:border-white/10 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={aiEntryLoading || !aiEntryText.trim()}
+                onClick={() => void handleAiQuickEntry()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-white hover:bg-sky-400 disabled:opacity-50"
+              >
+                {aiEntryLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                {aiEntryLoading ? 'Reading…' : 'Add to Sheet'}
               </button>
             </div>
           </div>

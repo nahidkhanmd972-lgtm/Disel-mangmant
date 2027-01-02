@@ -830,6 +830,8 @@ app.post('/api/fuel-ai', async (req, res) => {
         tankBalance?: unknown;
         meterTotal?: unknown;
         fleetCount?: unknown;
+        tanks?: unknown;
+        insights?: unknown;
         records?: unknown;
         refills?: unknown;
       }
@@ -843,12 +845,18 @@ app.post('/api/fuel-ai', async (req, res) => {
     ? snapshot.refills.slice(0, 10)
     : [];
 
+  const safeTanks = Array.isArray(snapshot?.tanks)
+    ? snapshot.tanks.slice(0, 20)
+    : [];
+
   const contextPayload = {
     company: typeof snapshot?.company === 'string' ? snapshot.company.slice(0, 120) : 'Fleet Operations',
     unit: snapshot?.unit === 'Gallons' ? 'Gallons' : 'Liters',
     tankBalance: typeof snapshot?.tankBalance === 'number' ? snapshot.tankBalance : 0,
     meterTotal: typeof snapshot?.meterTotal === 'number' ? snapshot.meterTotal : 0,
     fleetCount: typeof snapshot?.fleetCount === 'number' ? snapshot.fleetCount : 0,
+    ...(safeTanks.length > 0 ? { tanks: safeTanks } : {}),
+    ...(snapshot?.insights && typeof snapshot.insights === 'object' ? { insights: snapshot.insights } : {}),
     records: safeRecords,
     recentRefills: safeRefills,
   };
@@ -914,6 +922,92 @@ app.post('/api/fuel-ai', async (req, res) => {
   res.status(lastError?.status || 502).json({
     error: lastError?.message || 'Unable to reach Nahid AI right now.',
   });
+});
+
+app.post('/api/fuel-ai/parse-text', async (req, res) => {
+  const { geminiConnected, groqConnected } = getConfiguredProviders();
+  if (!geminiConnected && !groqConnected) {
+    res.status(503).json({ error: 'Nahid AI Quick Entry is temporarily unavailable.' });
+    return;
+  }
+
+  const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  if (!rawText) {
+    res.status(400).json({ error: 'Please type or speak your fuel entries first.' });
+    return;
+  }
+  if (rawText.length > 2500) {
+    res.status(400).json({ error: 'Text must be 2500 characters or fewer.' });
+    return;
+  }
+
+  const unitLabel = req.body?.unit === 'Gallons' ? 'Gallons' : 'Liters';
+  const fleetList = Array.isArray(req.body?.fleet)
+    ? req.body.fleet
+        .filter((f: unknown): f is { no: string; type: string } => Boolean(f && typeof f === 'object' && typeof (f as { no?: unknown }).no === 'string'))
+        .slice(0, 80)
+        .map((f: { no: string; type?: string }) => `${f.no}${f.type ? ` (${f.type})` : ''}`)
+    : [];
+
+  const parsePrompt = `You extract structured diesel fuel entries from short casual messages in English, Bengali (বাংলা), Banglish, or Malay.
+Never invent numbers or vehicles that are not in the message. Convert Bengali digits (০১২৩৪৫৬৭৮৯) to standard digits (0123456789).
+Return STRICT JSON ONLY with this shape:
+{"today_meter": number|null, "entries": [{"vehicle": "EX 301", "type": "Excavator", "liters": 120, "note": ""}]}
+${fleetList.length > 0 ? `Known fleet reference: ${fleetList.join(', ')}\n` : ''}Unit: ${unitLabel}
+Message:
+${rawText}`;
+
+  try {
+    let rawAnswer = '';
+    if (groqConnected) {
+      try {
+        const gRes = await callGroqProvider(parsePrompt);
+        rawAnswer = gRes.answer;
+      } catch {
+        // Fall through to Gemini
+      }
+    }
+    if (!rawAnswer && geminiConnected) {
+      const mRes = await callGeminiProvider(parsePrompt);
+      rawAnswer = mRes.answer;
+    }
+
+    const parsed = extractJsonObject(rawAnswer) as {
+      today_meter?: unknown;
+      entries?: unknown;
+    } | null;
+
+    if (!parsed) {
+      res.status(502).json({ error: 'Nahid AI could not understand those entries. Try writing like: EX 301 120, DT 104 85.' });
+      return;
+    }
+
+    const todayMeter =
+      typeof parsed.today_meter === 'number' && Number.isFinite(parsed.today_meter) && parsed.today_meter >= 0
+        ? Math.round(parsed.today_meter * 100) / 100
+        : null;
+
+    const rawEntries = Array.isArray(parsed.entries) ? parsed.entries : [];
+    const entries = rawEntries
+      .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+      .slice(0, 60)
+      .map((e) => {
+        const vehicle = String(e.vehicle ?? '').trim().toUpperCase().slice(0, 32);
+        const type = String(e.type ?? '').trim().slice(0, 32) || 'Machine';
+        const litersRaw = Number(e.liters);
+        const liters = Number.isFinite(litersRaw) && litersRaw >= 0 ? Math.round(litersRaw * 100) / 100 : 0;
+        const note = String(e.note ?? '').trim().slice(0, 80);
+        return { vehicle, type, liters, note };
+      })
+      .filter((e) => Boolean(e.vehicle) && e.liters > 0);
+
+    res.json({ todayMeter, entries });
+  } catch (err: unknown) {
+    const pErr = err as ProviderCallError;
+    res.status(pErr.status || 502).json({
+      error: pErr.message || 'Nahid AI could not parse that message right now.',
+    });
+  }
 });
 
 async function startServer() {

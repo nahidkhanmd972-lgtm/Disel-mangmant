@@ -420,7 +420,8 @@ export function getEffectiveTankCapacity(db: Pick<DB, 'tankCapacity' | 'tankBala
 
 export function computePercentOfCapacity(amount: number, capacity: number): number {
   if (!Number.isFinite(amount) || !Number.isFinite(capacity) || capacity <= 0) return 0;
-  return Math.round(((amount / capacity) * 100 + Number.EPSILON) * 10) / 10;
+  const raw = Math.round(((amount / capacity) * 100 + Number.EPSILON) * 10) / 10;
+  return Math.max(0, Math.min(100, raw));
 }
 
 export function ensureDbTanks(
@@ -891,7 +892,7 @@ export function formatOfficeReportText(params: {
     const pendingQty = summary.pendingRefill ?? 0;
     const pct =
       tank.capacity > 0
-        ? Math.round((Math.max(0, summary.closingBalance) / tank.capacity) * 100)
+        ? Math.max(0, Math.min(100, Math.round((Math.max(0, summary.closingBalance) / tank.capacity) * 100)))
         : 0;
 
     sumRefill = round2(sumRefill + summary.newRefill);
@@ -1028,6 +1029,119 @@ export function getTankStatus(
     label: 'Normal',
     subtitle: 'Tank Balance OK',
     percent,
+  };
+}
+
+export interface TankRunwayInsight {
+  tankId: string;
+  tankName: string;
+  balance: number;
+  capacity: number;
+  percent: number;
+  avgDailyUsage: number;
+  daysLeft: number | null;
+}
+
+export interface SmartFuelInsights {
+  avgDailyUsage: number;
+  totalBalance: number;
+  totalCapacity: number;
+  overallPercent: number;
+  daysLeft: number | null;
+  topVehicle: { vehicle: string; total: number } | null;
+  totalDispensed7d: number;
+  activeDaysCount: number;
+  pendingRefillsCount: number;
+  alertCount: number;
+  tankRunways: TankRunwayInsight[];
+}
+
+export function computeSmartInsights(db: DB, targetDate: string): SmartFuelInsights {
+  const tanks = ensureDbTanks(db);
+  const tankRunways: TankRunwayInsight[] = [];
+  let totalBalance = 0;
+  let totalCapacity = 0;
+  let totalAvgDaily = 0;
+
+  for (const tank of tanks) {
+    const tRecords = getTankRecords(db.records, tank.id)
+      .filter((r) => r.date <= targetDate && Number(r.dispensed) > 0)
+      .sort((a, b) => b.date.localeCompare(a.date))
+      .slice(0, 7);
+    const sum = getTankDaySummary(db, targetDate, tank.id);
+    const balance = Math.max(0, round2(sum.closingBalance));
+    const cap = tank.capacity > 0 ? tank.capacity : 0;
+    const avgDailyUsage =
+      tRecords.length > 0
+        ? round2(tRecords.reduce((acc, r) => acc + (Number(r.dispensed) || 0), 0) / tRecords.length)
+        : 0;
+    const daysLeft = avgDailyUsage > 0 ? Math.floor(balance / avgDailyUsage) : null;
+
+    totalBalance = round2(totalBalance + balance);
+    totalCapacity = round2(totalCapacity + cap);
+    totalAvgDaily = round2(totalAvgDaily + avgDailyUsage);
+
+    tankRunways.push({
+      tankId: tank.id,
+      tankName: tank.name,
+      balance,
+      capacity: cap,
+      percent: cap > 0 ? computePercentOfCapacity(balance, cap) : 0,
+      avgDailyUsage,
+      daysLeft,
+    });
+  }
+
+  const recentDates = Array.from(
+    new Set(
+      db.records
+        .filter((r) => r.date <= targetDate && Number(r.dispensed) > 0)
+        .map((r) => r.date)
+    )
+  )
+    .sort((a, b) => b.localeCompare(a))
+    .slice(0, 7);
+
+  const recentDateSet = new Set(recentDates);
+  const vehicleTotals = new Map<string, number>();
+  let totalDispensed7d = 0;
+
+  for (const rec of db.records) {
+    if (!recentDateSet.has(rec.date)) continue;
+    totalDispensed7d = round2(totalDispensed7d + (Number(rec.dispensed) || 0));
+    for (const entry of rec.entries) {
+      const code = entry.vehicle.trim().toUpperCase();
+      const qty = Number(entry.liters) || 0;
+      if (!code || qty <= 0) continue;
+      vehicleTotals.set(code, round2((vehicleTotals.get(code) ?? 0) + qty));
+    }
+  }
+
+  let topVehicle: { vehicle: string; total: number } | null = null;
+  for (const [vehicle, total] of vehicleTotals.entries()) {
+    if (!topVehicle || total > topVehicle.total) {
+      topVehicle = { vehicle, total };
+    }
+  }
+
+  const overallPercent =
+    totalCapacity > 0 ? computePercentOfCapacity(totalBalance, totalCapacity) : 0;
+  const daysLeft = totalAvgDaily > 0 ? Math.floor(totalBalance / totalAvgDaily) : null;
+  const pendingRefillsCount = db.refills.filter((r) => r.verified === false).length;
+  const alertCount = detectFuelAlerts(db, targetDate).length;
+
+  return {
+    avgDailyUsage: totalAvgDaily,
+    totalBalance,
+    totalCapacity,
+    overallPercent,
+    daysLeft,
+    topVehicle,
+    totalDispensed7d,
+    activeDaysCount: recentDates.length,
+    pendingRefillsCount,
+    alertCount,
+    tankRunways,
   };
 }
 

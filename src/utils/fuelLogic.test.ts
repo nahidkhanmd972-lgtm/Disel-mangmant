@@ -10,6 +10,7 @@ import {
   computeDispensed,
   computeMonthlyTotal,
   computePercentOfCapacity,
+  computeSmartInsights,
   computeVehicleSum,
   detectDuplicateVehicles,
   detectFuelAlerts,
@@ -566,6 +567,9 @@ test('unset capacity stays 0, suppresses false alerts, and computes exact % prog
   assert.equal(computePercentOfCapacity(3000, 12000), 25);
   assert.equal(computePercentOfCapacity(10800, 12000), 90);
   assert.equal(computePercentOfCapacity(500, 0), 0);
+  // Always cap at 100% max — never 200% or 300%
+  assert.equal(computePercentOfCapacity(20000, 10000), 100);
+  assert.equal(computePercentOfCapacity(30000, 10000), 100);
 
   const unsetStatus = getTankStatus(0, 0);
   assert.equal(unsetStatus.label, 'Set Capacity');
@@ -580,5 +584,58 @@ test('unset capacity stays 0, suppresses false alerts, and computes exact % prog
   const alerts = detectFuelAlerts(dbUnset, '2026-12-30');
   assert.equal(alerts.some((a) => a.code === 'over_capacity'), false);
   assert.equal(alerts.some((a) => a.code === 'low_stock'), false);
+
+  const insightDb = {
+    ...INITIAL_DB,
+    tanks: [{ id: 'tank-1', name: 'Tank 1', capacity: 10000, openingTankSeed: 20000, meterTotal: 1000, tankBalance: 20000 }],
+    tankBalance: 20000,
+    openingTankSeed: 20000,
+    records: [
+      {
+        date: '2026-12-29',
+        tankId: 'tank-1',
+        receiptId: 'R1',
+        prevMeter: 0,
+        todayMeter: 1000,
+        dispensed: 1000,
+        entries: [{ id: 'e1', serial: 1, vehicle: 'EX 301', type: 'Excavator', liters: 1000, time: '08:00' }],
+        vehSum: 1000,
+        fueledCount: 1,
+        missing: [],
+        dups: [],
+        openTank: 20000,
+        refill: 0,
+        closeTank: 19000,
+        diff: 0,
+        summary: '',
+      },
+      {
+        date: '2026-12-30',
+        tankId: 'tank-1',
+        receiptId: 'R2',
+        prevMeter: 1000,
+        todayMeter: 2000,
+        dispensed: 1000,
+        entries: [
+          { id: 'e2', serial: 1, vehicle: 'EX 301', type: 'Excavator', liters: 700, time: '08:00' },
+          { id: 'e3', serial: 2, vehicle: 'DT 104', type: 'Dumper', liters: 300, time: '09:00' },
+        ],
+        vehSum: 1000,
+        fueledCount: 2,
+        missing: [],
+        dups: [],
+        openTank: 19000,
+        refill: 0,
+        closeTank: 18000,
+        diff: 0,
+        summary: '',
+      },
+    ],
+  };
+  const insights = computeSmartInsights(insightDb, '2026-12-30');
+  assert.equal(insights.overallPercent, 100);
+  assert.equal(insights.avgDailyUsage, 1000);
+  assert.equal(insights.daysLeft, 18);
+  assert.deepEqual(insights.topVehicle, { vehicle: 'EX 301', total: 1700 });
 });
 

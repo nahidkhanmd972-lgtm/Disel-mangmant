@@ -20,6 +20,7 @@ import type { DB, Refill } from '../types/fuel';
 import {
   buildReceiptCsv,
   computePercentOfCapacity,
+  computeSmartInsights,
   detectFuelAlerts,
   ensureDbTanks,
   formatDisplayDate,
@@ -137,6 +138,8 @@ export function TankReceiptView({
     () => getTankStatus(daySummary.closingBalance, tankCapacity),
     [daySummary.closingBalance, tankCapacity]
   );
+  const insights = useMemo(() => computeSmartInsights(db, viewDate), [db, viewDate]);
+  const activeRunway = insights.tankRunways.find((t) => t.tankId === activeTank.id);
 
   const openPct = capacitySet
     ? computePercentOfCapacity(Math.max(0, daySummary.openingBalance), tankCapacity)
@@ -551,6 +554,8 @@ export function TankReceiptView({
           unitAbbrLabel={abbr}
           statusLabel={tankStatus.label}
           statusSubtitle={`${activeTank.name} · ${tankStatus.subtitle}`}
+          daysLeft={activeRunway?.daysLeft ?? null}
+          avgDailyUsage={activeRunway?.avgDailyUsage ?? 0}
           onUpdateCapacity={(nextCap) => onUpdateTankCapacity(nextCap, activeTank.id)}
           onUpdateBalance={
             onUpdateTankBalance
@@ -638,12 +643,19 @@ export function TankReceiptView({
                             Set your tank capacity above to see exact % full.
                           </span>
                         ) : previewOverCapacity ? (
-                          <>
-                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                            <span>
-                              Over capacity by {round2(previewNewTotal - tankCapacity).toLocaleString()} {abbr} (Capacity: {tankCapacity.toLocaleString()} {abbr})
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="inline-flex items-center gap-1">
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                              Tank will be 100% full ({round2(previewNewTotal - tankCapacity).toLocaleString()} {abbr} above saved capacity {tankCapacity.toLocaleString()} {abbr}).
                             </span>
-                          </>
+                            <button
+                              type="button"
+                              onClick={() => onUpdateTankCapacity(Math.round(previewNewTotal * 100) / 100, activeTank.id)}
+                              className="rounded-md bg-sky-500 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-sky-400"
+                            >
+                              Set Capacity to {Math.round(previewNewTotal).toLocaleString()}
+                            </button>
+                          </div>
                         ) : (
                           <>
                             <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />

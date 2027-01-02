@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import type { DB } from '../types/fuel';
 import {
+  computeSmartInsights,
   detectFuelAlerts,
   ensureDbTanks,
   formatDisplayDate,
@@ -98,6 +99,7 @@ export function DashboardView({
   );
 
   const todayAlerts = useMemo(() => detectFuelAlerts(db, today), [db, today]);
+  const insights = useMemo(() => computeSmartInsights(db, today), [db, today]);
 
   const handleAnalyze = async () => {
     setBriefErr('');
@@ -328,6 +330,43 @@ export function DashboardView({
           </div>
         </button>
       </section>
+
+      {/* Smart Fuel Insights Bar */}
+      {(insights.daysLeft !== null || insights.avgDailyUsage > 0 || insights.topVehicle) && (
+        <section
+          aria-label="Smart fuel insights"
+          className="grid grid-cols-3 gap-2.5 sm:gap-3"
+        >
+          <div className="panel-soft px-3.5 py-2.5">
+            <div className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+              Est. Days Left
+            </div>
+            <div className="mt-0.5 font-mono text-sm font-extrabold tabular-nums text-emerald-600 dark:text-emerald-400 sm:text-base">
+              {insights.daysLeft !== null ? `~${insights.daysLeft}d` : '—'}
+            </div>
+          </div>
+          <div className="panel-soft px-3.5 py-2.5">
+            <div className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+              Avg / Day
+            </div>
+            <div className="mt-0.5 font-mono text-sm font-extrabold tabular-nums text-sky-600 dark:text-sky-400 sm:text-base">
+              {insights.avgDailyUsage > 0 ? `${Math.round(insights.avgDailyUsage).toLocaleString()} ${abbr}` : '—'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenAi}
+            className="panel-soft px-3.5 py-2.5 text-left transition-colors hover:border-sky-400/60"
+          >
+            <div className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+              Top Vehicle
+            </div>
+            <div className="mt-0.5 truncate font-mono text-sm font-extrabold tabular-nums text-slate-900 dark:text-white sm:text-base">
+              {insights.topVehicle ? insights.topVehicle.vehicle : 'Ask AI'}
+            </div>
+          </button>
+        </section>
+      )}
 
       {/* Instant Shortage / Over / Pending Refill / Low Stock Alerts */}
       {todayAlerts.length > 0 && (
